@@ -1,0 +1,515 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>wgsl-ast-tools</title>
+    <style>
+      :root {
+        --bg: #1a1a1a;
+        --panel: #1a1a1a;
+        --panel-hover: #292929;
+        --border: #404040;
+        --text: #e6e6e6;
+        --muted: #7a7a7a;
+        --theme-accent: #f59e0b;
+        --function: #dcdcaa;
+        --font-sans:
+          -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial,
+          sans-serif;
+        --font-mono:
+          ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas,
+          "Liberation Mono", "Courier New", monospace;
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      html {
+        scroll-behavior: smooth;
+      }
+
+      body {
+        margin: 0;
+        min-height: 100vh;
+        background: var(--bg);
+        color: var(--text);
+        font-family: var(--font-sans);
+        line-height: 1.6;
+      }
+
+      a {
+        color: var(--theme-accent);
+        text-decoration: none;
+      }
+
+      a:hover,
+      a:focus-visible {
+        color: var(--function);
+        text-decoration: underline;
+        outline: none;
+      }
+
+      .site-header {
+        position: sticky;
+        top: 0;
+        z-index: 10;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 16px;
+        min-height: 60px;
+        padding: 12px 16px;
+        background: rgba(26, 26, 26, 0.96);
+        border-bottom: 1px solid var(--border);
+        backdrop-filter: blur(14px);
+      }
+
+      .site-brand {
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+        min-width: 0;
+      }
+
+      .site-title {
+        color: var(--text);
+        font-size: 1rem;
+        font-weight: 700;
+        line-height: 1.1;
+        text-decoration: none;
+      }
+
+      .site-title:hover,
+      .site-title:focus-visible {
+        color: var(--theme-accent);
+        text-decoration: none;
+      }
+
+      .site-subtitle {
+        color: var(--muted);
+        font-size: 0.75rem;
+        line-height: 1.2;
+        white-space: nowrap;
+      }
+
+      .site-nav {
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        gap: 18px;
+        margin-left: auto;
+      }
+
+      .site-nav-link {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        min-height: 34px;
+        padding: 0 2px;
+        border-bottom: 2px solid transparent;
+        color: var(--muted);
+        font-size: 12px;
+        font-weight: 700;
+        line-height: 1;
+        text-decoration: none;
+        transition:
+          border-color 0.15s ease,
+          color 0.15s ease;
+      }
+
+      .site-nav-link:hover,
+      .site-nav-link:focus-visible {
+        border-bottom-color: var(--text);
+        color: var(--text);
+        text-decoration: none;
+        outline: none;
+      }
+
+      .site-nav-link[aria-current="page"] {
+        border-bottom-color: var(--theme-accent);
+        color: var(--theme-accent);
+      }
+
+      .site-nav-link[aria-current="page"]:hover,
+      .site-nav-link[aria-current="page"]:focus-visible {
+        border-bottom-color: var(--theme-accent);
+        color: var(--theme-accent);
+      }
+
+      .github-link {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 6px;
+        min-height: 34px;
+        padding: 0 12px;
+        border: 1px solid var(--border);
+        border-radius: 5px;
+        background: var(--bg);
+        color: var(--text);
+        font-size: 12px;
+        font-weight: 700;
+        line-height: 1;
+        text-decoration: none;
+        transition:
+          border-color 0.15s ease,
+          background 0.15s ease,
+          color 0.15s ease;
+      }
+
+      .github-link:hover,
+      .github-link:focus-visible {
+        border-color: var(--text);
+        text-decoration: none;
+        outline: none;
+      }
+
+      .github-link svg {
+        width: 16px;
+        height: 16px;
+        fill: currentColor;
+      }
+
+      main {
+        width: min(1120px, calc(100% - 32px));
+        margin: 0 auto;
+        padding: 72px 0 48px;
+      }
+
+      .hero {
+        display: grid;
+        grid-template-columns: minmax(0, 1.1fr) minmax(320px, 0.9fr);
+        gap: 32px;
+        align-items: center;
+      }
+
+      p {
+        margin-top: 0;
+      }
+
+      .lead {
+        max-width: 680px;
+        margin-bottom: 28px;
+        color: #d7d7d7;
+        font-size: clamp(1rem, 2vw, 1.2rem);
+      }
+
+      .hero-actions {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 12px;
+      }
+
+      .button {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        min-height: 42px;
+        padding: 0 16px;
+        border: 1px solid var(--border);
+        background: var(--panel);
+        color: var(--text);
+        font-size: 14px;
+        font-weight: 700;
+        text-decoration: none;
+        border-radius: 7px;
+        transition:
+          transform 0.15s ease,
+          border-color 0.15s ease,
+          background 0.15s ease,
+          color 0.15s ease;
+      }
+
+      .button:hover,
+      .button:focus-visible {
+        border-color: var(--text);
+        text-decoration: none;
+      }
+
+      .install-panel {
+        margin: 0 0 18px;
+        border: 1px solid var(--border);
+        background: #111111;
+      }
+
+      .install-tabs {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 18px;
+        margin: 0;
+        padding: 5px 16px 0;
+      }
+
+      .install-tab {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        min-height: 34px;
+        padding: 0 2px;
+        border: 0;
+        border-bottom: 2px solid transparent;
+        background: transparent;
+        color: var(--muted);
+        cursor: pointer;
+        font-family: var(--font-sans);
+        font-size: 13px;
+        font-weight: 700;
+        line-height: 1;
+        transition:
+          border-color 0.15s ease,
+          color 0.15s ease;
+      }
+
+      .install-tab:hover,
+      .install-tab:focus-visible {
+        border-bottom-color: var(--border);
+        color: var(--text);
+        outline: none;
+      }
+
+      .install-tab.is-active,
+      .install-tab[aria-selected="true"] {
+        border-bottom-color: var(--theme-accent);
+        color: var(--theme-accent);
+      }
+
+      .install-tab.is-active:hover,
+      .install-tab.is-active:focus-visible,
+      .install-tab[aria-selected="true"]:hover,
+      .install-tab[aria-selected="true"]:focus-visible {
+        border-bottom-color: var(--theme-accent);
+        color: var(--theme-accent);
+      }
+
+      .install-command {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        background: #111111;
+      }
+
+      .install-command pre {
+        flex: 1;
+        min-width: 0;
+        margin: 0;
+        padding: 14px 0 16px 16px;
+        overflow-x: auto;
+        color: var(--function);
+        font-family: var(--font-mono);
+        font-size: 14px;
+        line-height: 1.5;
+      }
+
+      .copy-command {
+        flex: 0 0 auto;
+        min-height: 34px;
+        margin-right: 12px;
+        padding: 0 4px;
+        border: 0;
+        background: transparent;
+        color: var(--muted);
+        cursor: pointer;
+        font-family: var(--font-sans);
+        font-size: 13px;
+        font-weight: 700;
+        line-height: 1;
+        transition: color 0.15s ease;
+      }
+
+      .copy-command:hover,
+      .copy-command:focus-visible {
+        color: var(--text);
+        outline: none;
+      }
+
+      .footer {
+        margin-top: 72px;
+        padding-top: 20px;
+        border-top: 1px solid var(--border);
+        color: var(--muted);
+        font-size: 0.9rem;
+      }
+
+      .footer a {
+        color: var(--muted);
+        text-decoration: underline;
+      }
+
+      .footer a:hover,
+      .footer a:focus-visible {
+        color: var(--theme-accent);
+      }
+
+      @media (max-width: 900px) {
+        .site-header {
+          align-items: flex-start;
+          flex-wrap: wrap;
+        }
+
+        .site-nav {
+          order: 3;
+          width: 100%;
+          justify-content: flex-start;
+          overflow: auto;
+          padding-top: 4px;
+        }
+
+        .hero {
+          grid-template-columns: 1fr;
+        }
+
+        .install-command {
+          align-items: flex-start;
+          gap: 8px;
+        }
+
+        .copy-command {
+          margin: 0 12px 12px auto;
+        }
+      }
+
+      @media (max-width: 560px) {
+        .site-subtitle,
+        .github-link span {
+          display: none;
+        }
+
+        main {
+          padding-top: 42px;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <header class="site-header">
+      <div class="site-brand">
+        <a class="site-title" href="./" aria-current="page">wgsl-ast-tools</a>
+        <span class="site-subtitle"
+          >WGSL AST parser, encoder, and minifier</span
+        >
+      </div>
+      <nav class="site-nav" aria-label="Primary navigation">
+        <a class="site-nav-link" href="./" aria-current="page">Home</a>
+        <a class="site-nav-link" href="./playground/">Playground</a>
+        <a class="site-nav-link" href="./dist/reference.html">Reference</a>
+      </nav>
+      <a
+        class="github-link"
+        href="https://github.com/mochiya98/wgsl-ast-tools"
+        target="_blank"
+        rel="noreferrer"
+        aria-label="Open wgsl-ast-tools on GitHub"
+      >
+        <svg viewBox="0 0 16 16" aria-hidden="true" focusable="false">
+          <path
+            d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82A7.62 7.62 0 0 1 8 3.86c.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"
+          />
+        </svg>
+        <span>GitHub</span>
+      </a>
+    </header>
+
+    <main>
+      <section class="hero" aria-labelledby="hero-title">
+        <div>
+          <p class="lead">
+            WGSL AST decoder/encoder based on
+            <a href="https://github.com/gogpu/naga"
+              >naga - Pure Go Shader Compiler</a
+            >
+            and minifier
+          </p>
+          <div class="install-panel">
+            <div
+              class="install-tabs"
+              role="tablist"
+              aria-label="Package manager"
+            >
+              <button
+                class="install-tab is-active"
+                type="button"
+                role="tab"
+                aria-selected="true"
+                data-command="npm install wgsl-ast-tools"
+              >
+                npm
+              </button>
+              <button
+                class="install-tab"
+                type="button"
+                role="tab"
+                aria-selected="false"
+                data-command="yarn add wgsl-ast-tools"
+              >
+                yarn
+              </button>
+              <button
+                class="install-tab"
+                type="button"
+                role="tab"
+                aria-selected="false"
+                data-command="pnpm add wgsl-ast-tools"
+              >
+                pnpm
+              </button>
+            </div>
+            <div class="install-command">
+              <pre><code id="install-command">npm install wgsl-ast-tools</code></pre>
+              <button class="copy-command" type="button" data-copy-command>
+                Copy
+              </button>
+            </div>
+          </div>
+          <div class="hero-actions">
+            <a class="button" href="./playground/">Open Playground</a>
+            <a class="button" href="./dist/reference.html"
+              >View API Reference</a
+            >
+          </div>
+        </div>
+      </section>
+
+      <footer class="footer">
+        Created by <a href="https://github.com/mochiya98">@mochiya98</a>
+      </footer>
+    </main>
+
+    <script>
+      const installTabs = document.querySelectorAll(".install-tab");
+      const installCommand = document.querySelector("#install-command");
+      const copyCommand = document.querySelector("[data-copy-command]");
+
+      installTabs.forEach((tab) => {
+        tab.addEventListener("click", () => {
+          installTabs.forEach((item) => {
+            item.classList.remove("is-active");
+            item.setAttribute("aria-selected", "false");
+          });
+
+          tab.classList.add("is-active");
+          tab.setAttribute("aria-selected", "true");
+          installCommand.textContent = tab.dataset.command;
+          copyCommand.textContent = "Copy";
+        });
+      });
+
+      copyCommand.addEventListener("click", async () => {
+        const command = installCommand.textContent;
+
+        try {
+          await navigator.clipboard.writeText(command);
+          copyCommand.textContent = "Copied";
+        } catch {
+          const selection = window.getSelection();
+          const range = document.createRange();
+          range.selectNodeContents(installCommand);
+          selection.removeAllRanges();
+          selection.addRange(range);
+          copyCommand.textContent = "Select";
+        }
+      });
+    </script>
+  </body>
+</html>

@@ -1,0 +1,50 @@
+{
+  "name": "wgsl-ast-tools",
+  "version": "1.0.0",
+  "description": "WGSL AST decoder/encoder and minifier",
+  "author": "Yukimasa Funaoka <yukimasafunaoka@gmail.com> (http://github.com/mochiya98)",
+  "type": "module",
+  "main": "./dist/index.cjs",
+  "module": "./dist/es/index.js",
+  "browser": "./dist/index.umd.js",
+  "types": "./dist/es/index.d.ts",
+  "unpkg": "./dist/index.umd.js",
+  "jsdelivr": "./dist/index.umd.js",
+  "exports": {
+    ".": {
+      "types": "./dist/es/index.d.ts",
+      "import": "./dist/es/index.js",
+      "require": "./dist/index.cjs",
+      "default": "./dist/es/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "src",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "clean": "rm -rf dist",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "build": "rolldown -c rolldown.config.mjs && tsc -p tsconfig.json && node tsdoc-builder/build.mjs",
+    "test": "node --test --experimental-test-coverage",
+    "prepack": "yarn build",
+    "pretest": "yarn build",
+    "docs": "node tsdoc-builder/build.mjs"
+  },
+  "keywords": [
+    "wgsl",
+    "webgpu",
+    "ast",
+    "minifier",
+    "typescript"
+  ],
+  "license": "MIT",
+  "devDependencies": {
+    "rolldown": "^1.1.2",
+    "typescript": "^5.8.0"
+  },
+  "sideEffects": false,
+  "packageManager": "yarn@4.17.0"
+}
