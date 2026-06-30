@@ -1,122 +1,118 @@
-import type {
-  AliasDecl,
-  Attribute,
-  BindingArrayType,
-  BlockStmt,
-  ConstAssertDecl,
-  LexicalDecl,
-  Decl,
-  Expr,
-  FunctionDecl,
-  IdentExpr,
-  Parameter,
-  Stmt,
-  StructDecl,
-  StructMember,
-  SwitchCaseClause,
-  TypeNode,
-  VarDecl,
-} from "../ast.js";
+import type { Position } from "../ast.js";
 import type { Token } from "../lexer.js";
-import { Parser } from "./core.js";
-import {
-  ASSIGN_OPS,
-  PRECEDENCE,
-  TYPE_KEYWORDS,
-  UNARY_OPS,
-  canBeIdentifierName,
-  canBeName,
-  canBeTypeName,
-  spanFrom,
-  type ParsedExpr,
-  ParseError,
-} from "./shared.js";
-import type {} from "./methods.js";
+import { TEMPLATE_CLOSE_LEXEMES } from "../internal/syntax.js";
+import type { ParserContext } from "./core.js";
+import { canBeIdentifierName, canBeName, ParseError } from "./shared.js";
 
-export function installParserTokenMethods(): void {
-  Parser.prototype.expectSemicolon = function expectSemicolon(this: Parser): void {
-    if (!this.match(";")) throw this.error("expected ';'");
-  };
+const TEMPLATE_CLOSE_SPLITS: Record<string, readonly string[]> = {
+  ">>": [">", ">"],
+  ">=": [">", "="],
+  ">>=": [">", ">="],
+};
 
-  Parser.prototype.expectName = function expectName(this: Parser, message: string): Token {
-    if (!canBeName(this.peek())) throw this.error(message);
-    return this.advance();
-  };
+export function expectSemicolon(p: ParserContext): void {
+  if (!match(p, ";")) throw error(p, "expected ';'");
+}
 
-  Parser.prototype.expectIdentifierName = function expectIdentifierName(this: Parser, message: string): Token {
-    if (!canBeIdentifierName(this.peek())) throw this.error(message);
-    return this.advance();
-  };
+export function expectName(p: ParserContext, message: string): Token {
+  if (!canBeName(peek(p))) throw error(p, message);
+  return advance(p);
+}
 
-  Parser.prototype.expect = function expect(this: Parser, lexeme: string): Token {
-    if (this.match(lexeme)) return this.previous();
-    throw this.error(`expected '${lexeme}'`);
-  };
+export function expectIdentifierName(p: ParserContext, message: string): Token {
+  if (!canBeIdentifierName(peek(p))) throw error(p, message);
+  return advance(p);
+}
 
-  Parser.prototype.expectTemplateClose = function expectTemplateClose(this: Parser): Token {
-    const tok = this.peek();
-    if (tok.lexeme === ">") return this.advance();
-    if (this.splitTemplateCloseToken()) return this.advance();
-    throw this.error("expected '>'");
-  };
+export function expect(p: ParserContext, lexeme: string): Token {
+  if (match(p, lexeme)) return previous(p);
+  throw error(p, `expected '${lexeme}'`);
+}
 
-  Parser.prototype.splitTemplateCloseToken = function splitTemplateCloseToken(this: Parser): boolean {
-    const tok = this.peek();
-    const split = (left: string, right: string): void => {
-      const mid = { ...tok.span.start, column: tok.span.start.column + left.length, offset: tok.span.start.offset + left.length };
-      const first: Token = { ...tok, kind: "operator", lexeme: left, span: { start: tok.span.start, end: mid } };
-      const second: Token = { ...tok, kind: "operator", lexeme: right, span: { start: mid, end: tok.span.end } };
-      this.tokens.splice(this.current, 1, first, second);
+export function expectTemplateClose(p: ParserContext): Token {
+  const tok = peek(p);
+  if (tok.lexeme === ">") return advance(p);
+
+  const split = TEMPLATE_CLOSE_SPLITS[tok.lexeme];
+  if (!split) throw error(p, "expected '>'");
+
+  if (p.virtualTokens[0] === tok) p.virtualTokens.shift();
+  else p.current++;
+  const splitTokens = splitLexemes(tok, split);
+  const first = splitTokens[0]!;
+  p.previousToken = first;
+  p.virtualTokens.unshift(...splitTokens.slice(1));
+  return first;
+}
+
+export function isTemplateClose(p: ParserContext): boolean {
+  return TEMPLATE_CLOSE_LEXEMES.has(peek(p).lexeme);
+}
+
+export function match(p: ParserContext, lexeme: string): boolean {
+  if (!check(p, lexeme)) return false;
+  advance(p);
+  return true;
+}
+
+export function check(p: ParserContext, lexeme: string): boolean {
+  return !isAtEnd(p) && peek(p).lexeme === lexeme;
+}
+
+export function advance(p: ParserContext): Token {
+  if (p.virtualTokens.length > 0) {
+    const token = p.virtualTokens.shift()!;
+    p.previousToken = token;
+    return token;
+  }
+  if (!isAtEnd(p)) p.current++;
+  const token = p.tokens[p.current - 1] ?? p.tokens[0]!;
+  p.previousToken = token;
+  return token;
+}
+
+export function isAtEnd(p: ParserContext): boolean {
+  return peek(p).kind === "eof";
+}
+
+export function peek(p: ParserContext, offset = 0): Token {
+  if (offset < p.virtualTokens.length) return p.virtualTokens[offset]!;
+  return (
+    p.tokens[p.current + offset - p.virtualTokens.length] ??
+    p.tokens[p.tokens.length - 1]!
+  );
+}
+
+export function previous(p: ParserContext): Token {
+  return p.previousToken ?? p.tokens[0]!;
+}
+
+export function error(p: ParserContext, message: string): ParseError {
+  return new ParseError(message, peek(p));
+}
+
+function splitLexemes(token: Token, lexemes: readonly string[]): Token[] {
+  let start = token.span.start;
+  return lexemes.map((lexeme) => {
+    const end = advancePosition(start, lexeme);
+    const split: Token = {
+      ...token,
+      kind:
+        lexeme.length === 1 && "(){}[],;.@:".includes(lexeme)
+          ? "punct"
+          : "operator",
+      lexeme,
+      span: { start, end },
     };
+    start = end;
+    return split;
+  });
+}
 
-    if (tok.lexeme === ">>") {
-      split(">", ">");
-      return true;
-    }
-    if (tok.lexeme === ">=") {
-      split(">", "=");
-      return true;
-    }
-    if (tok.lexeme === ">>=") {
-      split(">", ">=");
-      return true;
-    }
-    return false;
-  };
-
-  Parser.prototype.isTemplateClose = function isTemplateClose(this: Parser): boolean {
-    const lx = this.peek().lexeme;
-    return lx === ">" || lx === ">>" || lx === ">=" || lx === ">>=";
-  };
-
-  Parser.prototype.match = function match(this: Parser, lexeme: string): boolean {
-    if (!this.check(lexeme)) return false;
-    this.advance();
-    return true;
-  };
-
-  Parser.prototype.check = function check(this: Parser, lexeme: string): boolean {
-    return !this.isAtEnd() && this.peek().lexeme === lexeme;
-  };
-
-  Parser.prototype.advance = function advance(this: Parser): Token {
-    if (!this.isAtEnd()) this.current++;
-    return this.previous();
-  };
-
-  Parser.prototype.isAtEnd = function isAtEnd(this: Parser): boolean {
-    return this.peek().kind === "eof";
-  };
-
-  Parser.prototype.peek = function peek(this: Parser, offset = 0): Token {
-    return this.tokens[this.current + offset] ?? this.tokens[this.tokens.length - 1]!;
-  };
-
-  Parser.prototype.previous = function previous(this: Parser): Token {
-    return this.tokens[this.current - 1] ?? this.tokens[0]!;
-  };
-
-  Parser.prototype.error = function error(this: Parser, message: string): ParseError {
-    return new ParseError(message, this.peek());
+function advancePosition(position: Position, text: string): Position {
+  return {
+    ...position,
+    column: position.column + text.length,
+    offset: position.offset + text.length,
   };
 }

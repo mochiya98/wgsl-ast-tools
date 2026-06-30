@@ -1,10 +1,13 @@
-import { cloneModulePreservingReferences, type Module, type Position } from "../ast.js";
-import { encode } from "../encode.js";
-import { tokenize, type Token } from "../lexer.js";
-import { parse } from "../parser/index.js";
+import { cloneModulePreservingReferences, emptyModule, reindexModule, type BlockStmt, type Module, type Position } from "../ast.js";
+import { encode, encodeStatementListFragment } from "../encode.js";
+import { scanTriviaOrComment, tokenize, type Token } from "../lexer.js";
+import { parse, parseStatementListFragment, type ParseFragmentKind } from "../parser/index.js";
+import { needsSpaceAtUnknownLeftBoundary, needsSpaceAtUnknownRightBoundary, needsSpaceBetweenLexemes } from "../internal/token-boundary.js";
+import { walk } from "../walk.js";
 import { applyMinify, addMinifyPlan } from "./apply.js";
 import { emptyMinifyPlan } from "./plan.js";
 import type { MinifyOptions, MinifyPlan, MinifyTokenInfo } from "./types.js";
+import type { RemoveUnusedOptions } from "./unused.js";
 
 export interface TokenMinifyFallbackResult {
   code: string;
@@ -149,28 +152,6 @@ function fallbackCommentParts(input: string): FallbackCommentPart[] {
   };
 
   for (let i = 0; i < input.length;) {
-    if (input.startsWith("//", i)) {
-      const end = lineCommentEnd(input, i + 2);
-      if (end === input.length) {
-        push("code", codeStart, i);
-        push("protected", i, input.length);
-        return parts;
-      }
-      i = end;
-      continue;
-    }
-
-    if (input.startsWith("/*", i)) {
-      const end = blockCommentEnd(input, i + 2);
-      if (end === undefined) {
-        push("code", codeStart, i);
-        push("protected", i, input.length);
-        return parts;
-      }
-      i = end;
-      continue;
-    }
-
     if (input.startsWith("*/", i)) {
       // A lone block-comment terminator means this fallback chunk may have
       // started inside a block comment. Preserve the whole prefix up to the
@@ -182,33 +163,23 @@ function fallbackCommentParts(input: string): FallbackCommentPart[] {
       continue;
     }
 
-    i++;
+    const trivia = scanTriviaOrComment(input, i);
+    if (!trivia) {
+      i++;
+      continue;
+    }
+
+    if ((trivia.kind === "lineComment" || trivia.kind === "blockComment") && !trivia.closed) {
+      push("code", codeStart, trivia.start);
+      push("protected", trivia.start, input.length);
+      return parts;
+    }
+
+    i = trivia.end;
   }
 
   push("code", codeStart, input.length);
   return parts;
-}
-
-function blockCommentEnd(input: string, start: number): number | undefined {
-  let depth = 1;
-  for (let i = start; i < input.length;) {
-    if (input.startsWith("/*", i)) {
-      depth++;
-      i += 2;
-    } else if (input.startsWith("*/", i)) {
-      depth--;
-      i += 2;
-      if (depth === 0) return i;
-    } else {
-      i++;
-    }
-  }
-  return undefined;
-}
-
-function lineCommentEnd(input: string, start: number): number {
-  const newline = input.indexOf("\n", start);
-  return newline === -1 ? input.length : newline + 1;
 }
 
 function transformParseableFragments(
@@ -258,20 +229,79 @@ interface TokenBoundaryOptions {
 }
 
 interface FallbackFragmentContext {
-  firstSemicolon: number;
-  lastSemicolon: number;
   boundary: TokenBoundaryOptions;
+  tokenCount: number;
 }
 
-const SEMICOLON_FRAGMENT_CANDIDATES: readonly FragmentCandidate[] = [
-  { kind: "module", renameLocals: false },
-  { kind: "statement", renameLocals: false },
+interface TokenRange {
+  startIndex: number;
+  endIndex: number;
+  startOffset: number;
+  endOffset: number;
+}
+
+interface FragmentCapabilities {
+  parseKind: ParseFragmentKind;
+  closedLocalScope: boolean;
+  closedModuleScope: boolean;
+  exposedLeadingBoundary: boolean;
+  exposedTrailingBoundary: boolean;
+}
+
+interface FragmentStrategy {
+  name: string;
+  findEnds(tokens: Token[], startIndex: number, context: FallbackFragmentContext): number[];
+  capabilities(range: TokenRange, context: FallbackFragmentContext): readonly FragmentCapabilities[];
+}
+
+const semicolonFragmentStrategy: FragmentStrategy = {
+  name: "semicolon",
+  findEnds(tokens, startIndex) {
+    const end = findCompleteSemicolonEnd(tokens, startIndex);
+    return end === undefined ? [] : [end];
+  },
+  capabilities(range, context) {
+    return [
+      fragmentCapabilities("module", range, context, false),
+      fragmentCapabilities("statementList", range, context, false),
+    ];
+  },
+};
+
+const bracedFragmentStrategy: FragmentStrategy = {
+  name: "braced",
+  findEnds(tokens, startIndex, context) {
+    return findCompleteStatementCandidateEnds(tokens, startIndex, context);
+  },
+  capabilities(range, context) {
+    return [
+      fragmentCapabilities("module", range, context, true),
+      fragmentCapabilities("statementList", range, context, true),
+    ];
+  },
+};
+
+const FRAGMENT_STRATEGIES: readonly FragmentStrategy[] = [
+  bracedFragmentStrategy,
+  semicolonFragmentStrategy,
 ];
 
-const BRACED_FRAGMENT_CANDIDATES: readonly FragmentCandidate[] = [
-  { kind: "module", renameLocals: true },
-  { kind: "statement", renameLocals: false },
-];
+function fragmentCapabilities(
+  parseKind: ParseFragmentKind,
+  range: TokenRange,
+  context: FallbackFragmentContext,
+  closedLocalScope: boolean,
+): FragmentCapabilities {
+  const exposedLeadingBoundary = context.boundary.preserveLeadingBoundary && range.startIndex === 0;
+  const exposedTrailingBoundary = context.boundary.preserveTrailingBoundary && range.endIndex === context.tokenCount;
+  return {
+    parseKind,
+    closedLocalScope,
+    closedModuleScope: parseKind === "module" && !exposedLeadingBoundary && !exposedTrailingBoundary && range.startIndex === 0 && range.endIndex === context.tokenCount,
+    exposedLeadingBoundary,
+    exposedTrailingBoundary,
+  };
+}
 
 function tryReplacement(
   input: string,
@@ -281,60 +311,26 @@ function tryReplacement(
   plan: MinifyPlan,
   context: FallbackFragmentContext,
 ): Replacement | undefined {
-  if (isStatementSeparator(tokens[startIndex]!)) return undefined;
+  if (!canStartFragmentAt(tokens, startIndex)) return undefined;
 
-  return (
-    tryBracedReplacement(input, tokens, startIndex, options, plan, context) ??
-    trySemicolonReplacement(input, tokens, startIndex, options, plan, context)
-  );
-}
-
-function trySemicolonReplacement(
-  input: string,
-  tokens: Token[],
-  startIndex: number,
-  options: MinifyOptions,
-  plan: MinifyPlan,
-  context: FallbackFragmentContext,
-): Replacement | undefined {
-  const endIndex = findCompleteSemicolonEnd(tokens, startIndex);
-  return endIndex === undefined
-    ? undefined
-    : tryRangeReplacement(
-        input,
-        tokens,
-        startIndex,
-        endIndex,
-        options,
-        plan,
-        context,
-        SEMICOLON_FRAGMENT_CANDIDATES,
-      );
-}
-
-function tryBracedReplacement(
-  input: string,
-  tokens: Token[],
-  startIndex: number,
-  options: MinifyOptions,
-  plan: MinifyPlan,
-  context: FallbackFragmentContext,
-): Replacement | undefined {
-  for (const endIndex of findBracedCandidateEnds(tokens, startIndex)) {
-    if (isProtectedBoundarySemicolon(tokens[endIndex - 1]!, context)) continue;
-    const replacement = tryRangeReplacement(
-      input,
-      tokens,
-      startIndex,
-      endIndex,
-      options,
-      plan,
-      context,
-      BRACED_FRAGMENT_CANDIDATES,
-    );
-    if (replacement) return replacement;
+  for (const strategy of FRAGMENT_STRATEGIES) {
+    for (const endIndex of strategy.findEnds(tokens, startIndex, context)) {
+      const replacement = tryRangeReplacement(input, tokens, startIndex, endIndex, options, plan, context, strategy);
+      if (replacement) return replacement;
+    }
   }
+
   return undefined;
+}
+
+
+function canStartFragmentAt(tokens: Token[], startIndex: number): boolean {
+  const token = tokens[startIndex]!;
+  if (isStatementSeparator(token)) return false;
+  // Do not treat the `if` part of an already-detached `else if` as an independent
+  // fallback fragment. Keep fallback boundary policy centralized here instead of
+  // spreading ad-hoc guards through candidate range discovery.
+  return !(token.lexeme === "if" && tokens[startIndex - 1]?.lexeme === "else");
 }
 
 function tryRangeReplacement(
@@ -345,51 +341,31 @@ function tryRangeReplacement(
   options: MinifyOptions,
   plan: MinifyPlan,
   context: FallbackFragmentContext,
-  candidates: readonly FragmentCandidate[],
+  strategy: FragmentStrategy,
 ): Replacement | undefined {
   const startOffset = tokens[startIndex]!.span.start.offset;
   const endOffset = tokens[endIndex - 1]!.span.end.offset;
   const source = input.slice(startOffset, endOffset);
+  const range: TokenRange = { startIndex, endIndex, startOffset, endOffset };
   const code = minifyFragmentCandidates(
     source,
     options,
     plan,
-    canSimplifyParensInFallbackFragment(startOffset, endOffset, context),
-    candidates,
+    strategy.capabilities(range, context),
   );
   return code === undefined ? undefined : { startOffset, endOffset, nextIndex: endIndex, code };
 }
 
-interface FragmentOptions {
-  renameLocals: boolean;
-  removeRedundantParens: boolean;
-}
-
-type FragmentKind = "module" | "statement";
-
-interface FragmentCandidate {
-  kind: FragmentKind;
-  renameLocals: boolean;
-}
+type FragmentAst = Module | BlockStmt;
 
 function minifyFragmentCandidates(
   source: string,
   options: MinifyOptions,
   plan: MinifyPlan,
-  removeRedundantParens: boolean,
-  candidates: readonly FragmentCandidate[],
+  candidates: readonly FragmentCapabilities[],
 ): string | undefined {
-  for (const candidate of candidates) {
-    const code = minifyFragment(
-      source,
-      options,
-      plan,
-      {
-        renameLocals: candidate.renameLocals,
-        removeRedundantParens,
-      },
-      candidate.kind,
-    );
+  for (const caps of candidates) {
+    const code = minifyFragment(source, options, plan, caps);
     if (code !== undefined) return code;
   }
   return undefined;
@@ -399,40 +375,157 @@ function minifyFragment(
   source: string,
   options: MinifyOptions,
   plan: MinifyPlan,
-  fragment: FragmentOptions,
-  kind: FragmentKind,
+  caps: FragmentCapabilities,
 ): string | undefined {
-  try {
-    const ast = cloneModulePreservingReferences(parse(wrapFragmentSource(source, kind)));
-    const fragmentPlan = applyMinify(ast, fragmentOptions(options, fragment));
-    const encoded = encodeFragmentModule(ast, fragment);
-    if (!preservesAst(ast, encoded)) return undefined;
-    const code = unwrapEncodedFragment(encoded, kind);
-    addMinifyPlan(plan, fragmentPlan);
-    return code;
-  } catch {
-    return undefined;
+  const canRemoveParens = (options.removeRedundantParens ?? true) && canRewriteExprBoundaries(caps);
+  const parenAttempts = canRemoveParens ? [true, false] : [false];
+
+  for (const removeRedundantParens of parenAttempts) {
+    try {
+      const ast = cloneFragmentPreservingReferences(parseFragmentSource(source, caps.parseKind));
+      const fragmentPlan = applyMinifyToFragment(
+        ast,
+        optionsForFragment(options, caps, removeRedundantParens),
+        removeUnusedOptionsForFragment(options, caps, ast, source),
+      );
+      const encoded = encodeFragmentAst(ast, caps.parseKind, removeRedundantParens);
+      if (!preservesFragmentAst(ast, encoded, caps.parseKind)) continue;
+      if (removeRedundantParens && !sameExposedBoundary(source, encoded)) continue;
+
+      addMinifyPlan(plan, fragmentPlan);
+      return encoded;
+    } catch {
+      // Try the next candidate or retry with preserved parentheses.
+    }
   }
+  return undefined;
 }
 
-function wrapFragmentSource(source: string, kind: FragmentKind): string {
-  return kind === "statement" ? `fn __wgsl_ast_tools_fallback(){${source}}` : source;
+function parseFragmentSource(source: string, kind: ParseFragmentKind): FragmentAst {
+  return kind === "module" ? parse(source) : parseStatementListFragment(source);
 }
 
-function unwrapEncodedFragment(encoded: string, kind: FragmentKind): string {
-  if (kind === "module") return encoded;
-  const bodyStart = encoded.indexOf("{");
-  const bodyEnd = encoded.lastIndexOf("}");
-  return encoded.slice(bodyStart + 1, bodyEnd);
+function cloneFragmentPreservingReferences(ast: FragmentAst): FragmentAst {
+  return ast.kind === "Module"
+    ? cloneModulePreservingReferences(ast)
+    : JSON.parse(JSON.stringify(ast)) as BlockStmt;
 }
 
-function preservesAst(ast: Module, encoded: string): boolean {
-  try {
-    return JSON.stringify(stripNonSemanticFields(parse(encoded))) === JSON.stringify(stripNonSemanticFields(ast));
-  } catch {
-    return false;
-  }
+function optionsForFragment(
+  userOptions: MinifyOptions,
+  caps: FragmentCapabilities,
+  removeRedundantParens: boolean,
+): MinifyOptions {
+  return {
+    ...userOptions,
+    renameLocals: (userOptions.renameLocals ?? true) && caps.closedLocalScope && caps.parseKind === "module",
+    removeRedundantParens,
+  };
 }
+
+function removeUnusedOptionsForFragment(
+  userOptions: MinifyOptions,
+  caps: FragmentCapabilities,
+  ast: FragmentAst,
+  source: string,
+): RemoveUnusedOptions | false {
+  if (!caps.closedLocalScope) return false;
+  const pruneTopLevelUnused = userOptions.keepTopLevelUnused === false;
+  const openScopes = openScopesForFragment(ast, caps, source);
+  return {
+    pruneTopLevel: caps.closedModuleScope && pruneTopLevelUnused,
+    pruneLocals: true,
+    pruneRootLocals: caps.parseKind === "module",
+    removeConstAssert: caps.closedModuleScope ? "all" : "localsOnly",
+    ...(openScopes ? { openScopes } : {}),
+  };
+}
+
+function openScopesForFragment(ast: FragmentAst, caps: FragmentCapabilities, source: string): WeakSet<BlockStmt> | undefined {
+  if (!caps.exposedTrailingBoundary) return undefined;
+
+  const openScopes = new WeakSet<BlockStmt>();
+  walk(ast, {
+    enter(node) {
+      if (
+        node.kind === "LoopStmt" &&
+        node.continuing === undefined &&
+        node.span?.end.offset === source.length
+      ) {
+        openScopes.add(node.body);
+      }
+    },
+  });
+  return openScopes;
+}
+
+function canRewriteExprBoundaries(caps: FragmentCapabilities): boolean {
+  // Boundary-sensitive rewrites are checked against the encoded replacement's
+  // first/last token signature before the replacement is accepted.
+  return caps.parseKind === "module" || caps.parseKind === "statementList";
+}
+
+function applyMinifyToFragment(
+  ast: FragmentAst,
+  options: MinifyOptions,
+  removeUnused: RemoveUnusedOptions | false,
+): MinifyPlan {
+  if (ast.kind === "Module") return applyMinify(ast, options, { removeUnused });
+
+  const module = moduleForStatementListFragment(ast);
+  const plan = applyMinify(module, options, { removeUnused });
+  return plan;
+}
+
+function moduleForStatementListFragment(block: BlockStmt): Module {
+  const module = emptyModule();
+  module.declarations.push({
+    kind: "FunctionDecl",
+    name: "__wgsl_ast_tools_fragment",
+    params: [],
+    returnAttrs: [],
+    attributes: [],
+    body: block,
+  });
+  return reindexModule(module);
+}
+
+function encodeFragmentAst(ast: FragmentAst, kind: ParseFragmentKind, removeRedundantParens: boolean): string {
+  const options = { minify: true, preserveParens: !removeRedundantParens };
+  return (kind === "module"
+    ? encode(ast as Module, options)
+    : encodeStatementListFragment(ast as BlockStmt, options)
+  ).trim();
+}
+
+function preservesFragmentAst(ast: FragmentAst, encoded: string, kind: ParseFragmentKind): boolean {
+  const reparsed = parseFragmentSource(encoded, kind);
+  return JSON.stringify(stripNonSemanticFields(reparsed)) === JSON.stringify(stripNonSemanticFields(ast));
+}
+
+interface BoundarySignature {
+  firstLexeme: string | undefined;
+  lastLexeme: string | undefined;
+}
+
+function sameExposedBoundary(before: string, after: string): boolean {
+  const beforeSignature = boundarySignature(before);
+  const afterSignature = boundarySignature(after);
+  return beforeSignature.firstLexeme === afterSignature.firstLexeme && beforeSignature.lastLexeme === afterSignature.lastLexeme;
+}
+
+function boundarySignature(source: string): BoundarySignature {
+  const tokens = tokensWithoutEof(source);
+  return {
+    firstLexeme: tokens[0]?.lexeme,
+    lastLexeme: tokens[tokens.length - 1]?.lexeme,
+  };
+}
+
+function tokensWithoutEof(source: string): Token[] {
+  return tokenize(source).filter((token) => token.kind !== "eof");
+}
+
 
 function stripNonSemanticFields(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(stripNonSemanticFields);
@@ -457,95 +550,85 @@ function isParenExprRecord(value: object): value is { kind: "ParenExpr"; expr: u
   );
 }
 
-function fragmentOptions(options: MinifyOptions, fragment: FragmentOptions): MinifyOptions {
-  return {
-    ...options,
-    renameLocals: fragment.renameLocals && (options.renameLocals ?? true),
-    removeRedundantParens: fragment.removeRedundantParens && (options.removeRedundantParens ?? true),
-  };
+type DelimiterKey = "paren" | "bracket" | "brace";
+
+const DELIMITERS = {
+  "(": { key: "paren", delta: 1 },
+  ")": { key: "paren", delta: -1 },
+  "[": { key: "bracket", delta: 1 },
+  "]": { key: "bracket", delta: -1 },
+  "{": { key: "brace", delta: 1 },
+  "}": { key: "brace", delta: -1 },
+} as const satisfies Record<string, { key: DelimiterKey; delta: 1 | -1 }>;
+
+interface DelimiterState {
+  paren: number;
+  bracket: number;
+  brace: number;
+  sawBrace: boolean;
 }
 
-function encodeFragmentModule(ast: Module, fragment: FragmentOptions): string {
-  return encode(ast, {
-    minify: true,
-    preserveParens: !fragment.removeRedundantParens,
-  }).trim();
-}
+type BalancedRangeEvent =
+  | { kind: "semicolonAtTopLevel"; endIndex: number; token: Token }
+  | { kind: "balancedAfterBrace"; endIndex: number; token: Token };
 
-class DelimiterDepth {
-  parens = 0;
-  brackets = 0;
-  braces = 0;
-  sawBrace = false;
+function* scanBalancedRanges(tokens: Token[], startIndex: number): Iterable<BalancedRangeEvent> {
+  const depth: DelimiterState = { paren: 0, bracket: 0, brace: 0, sawBrace: false };
 
-  add(lexeme: string): void {
-    switch (lexeme) {
-      case "(":
-        this.parens++;
-        break;
-      case ")":
-        this.parens--;
-        break;
-      case "[":
-        this.brackets++;
-        break;
-      case "]":
-        this.brackets--;
-        break;
-      case "{":
-        this.braces++;
-        this.sawBrace = true;
-        break;
-      case "}":
-        this.braces--;
-        break;
+  for (let i = startIndex; i < tokens.length; i++) {
+    const token = tokens[i]!;
+    const delimiter = DELIMITERS[token.lexeme as keyof typeof DELIMITERS];
+    if (delimiter) {
+      depth[delimiter.key] += delimiter.delta;
+      if (delimiter.key === "brace" && delimiter.delta > 0) depth.sawBrace = true;
+    }
+
+    if (delimiterDepthUnderflow(depth)) return;
+
+    if (delimiterDepthBalanced(depth)) {
+      if (token.lexeme === ";") yield { kind: "semicolonAtTopLevel", endIndex: i + 1, token };
+      if (depth.sawBrace) yield { kind: "balancedAfterBrace", endIndex: i + 1, token };
     }
   }
+}
 
-  get underflow(): boolean {
-    return this.parens < 0 || this.brackets < 0 || this.braces < 0;
-  }
+function delimiterDepthUnderflow(depth: DelimiterState): boolean {
+  return depth.paren < 0 || depth.bracket < 0 || depth.brace < 0;
+}
 
-  get balanced(): boolean {
-    return this.parens === 0 && this.brackets === 0 && this.braces === 0;
-  }
+function delimiterDepthBalanced(depth: DelimiterState): boolean {
+  return depth.paren === 0 && depth.bracket === 0 && depth.brace === 0;
 }
 
 function findCompleteSemicolonEnd(tokens: Token[], startIndex: number): number | undefined {
-  const depth = new DelimiterDepth();
-  for (let i = startIndex; i < tokens.length; i++) {
-    const lexeme = tokens[i]!.lexeme;
-    depth.add(lexeme);
-    if (depth.underflow) return undefined;
-    if (lexeme === ";" && depth.balanced) return i + 1;
+  for (const event of scanBalancedRanges(tokens, startIndex)) {
+    if (event.kind === "semicolonAtTopLevel") return event.endIndex;
   }
   return undefined;
 }
 
+function findCompleteStatementCandidateEnds(
+  tokens: Token[],
+  startIndex: number,
+  _context: FallbackFragmentContext,
+): number[] {
+  return findBracedCandidateEnds(tokens, startIndex)
+    .filter((endIndex) => !isDanglingElseBoundary(tokens, endIndex));
+}
+
 function findBracedCandidateEnds(tokens: Token[], startIndex: number): number[] {
-  const depth = new DelimiterDepth();
   const ends: number[] = [];
-
-  for (let i = startIndex; i < tokens.length; i++) {
-    const lexeme = tokens[i]!.lexeme;
-    depth.add(lexeme);
-
-    if (depth.underflow) break;
-    if (depth.sawBrace && depth.balanced) ends.push(i + 1);
-    if (depth.sawBrace && depth.balanced && lexeme === ";") break;
+  for (const event of scanBalancedRanges(tokens, startIndex)) {
+    if (event.kind === "balancedAfterBrace") ends.push(event.endIndex);
+    if (event.kind === "semicolonAtTopLevel") break;
   }
-
   return ends.reverse();
 }
 
 function fallbackFragmentContext(tokens: Token[], boundary: TokenBoundaryOptions): FallbackFragmentContext {
-  const semicolonOffsets = tokens
-    .filter(isStatementSeparator)
-    .map((token) => token.span.start.offset);
   return {
-    firstSemicolon: semicolonOffsets[0] ?? -1,
-    lastSemicolon: semicolonOffsets[semicolonOffsets.length - 1] ?? -1,
     boundary,
+    tokenCount: tokens.length,
   };
 }
 
@@ -557,30 +640,8 @@ function isStatementSeparator(token: Token): boolean {
   return token.lexeme === ";";
 }
 
-function canSimplifyParensInFallbackFragment(
-  startOffset: number,
-  endOffset: number,
-  context: FallbackFragmentContext,
-): boolean {
-  // Redundant-paren removal is only safe after a previous semicolon has already
-  // anchored the token boundary. This keeps the first statement in a chunk
-  // conservative while allowing complete semicolon-terminated interior
-  // fragments to use the AST minifier normally.
-  return (
-    context.firstSemicolon >= 0 &&
-    context.lastSemicolon > context.firstSemicolon &&
-    startOffset > context.firstSemicolon &&
-    endOffset <= context.lastSemicolon + 1
-  );
-}
-
-function isProtectedBoundarySemicolon(token: Token, context: FallbackFragmentContext): boolean {
-  if (!isStatementSeparator(token)) return false;
-  const offset = token.span.start.offset;
-  return (
-    (context.boundary.preserveLeadingBoundary && offset === context.firstSemicolon) ||
-    (context.boundary.preserveTrailingBoundary && offset === context.lastSemicolon)
-  );
+function isDanglingElseBoundary(tokens: Token[], endIndex: number): boolean {
+  return tokens[endIndex]?.lexeme === "else";
 }
 
 function minifyTokenStream(
@@ -607,11 +668,8 @@ function minifyTokenStream(
 }
 
 function needsSpaceBetween(left: Token, right: Token): boolean {
-  return needsSpaceForValidTokenBoundary(left.lexeme, right.lexeme);
+  return needsSpaceBetweenLexemes(left.lexeme, right.lexeme);
 }
-
-const LEFT_BOUNDARY_PROBES = ["return", "let", "if", "true", "_", "0", "-", "&", "/", ">"] as const;
-const RIGHT_BOUNDARY_PROBES = ["a", "true", "0", ".", "=", "-", "&", "*", ">"] as const;
 
 function hasLeadingTrivia(token: Token): boolean {
   return token.span.start.offset > 0;
@@ -622,22 +680,10 @@ function hasTrailingTrivia(input: string, token: Token): boolean {
 }
 
 function needsLeadingSpaceBefore(token: Token): boolean {
-  return LEFT_BOUNDARY_PROBES.some((left) => needsSpaceForValidTokenBoundary(left, token.lexeme));
+  return needsSpaceAtUnknownLeftBoundary(token.lexeme);
 }
 
 function needsTrailingSpaceAfter(token: Token): boolean {
-  return RIGHT_BOUNDARY_PROBES.some((right) => needsSpaceForValidTokenBoundary(token.lexeme, right));
+  return needsSpaceAtUnknownRightBoundary(token.lexeme);
 }
 
-function needsSpaceForValidTokenBoundary(left: string, right: string): boolean {
-  return !keepsSameTokenBoundary(left, right);
-}
-
-function keepsSameTokenBoundary(left: string, right: string): boolean {
-  try {
-    const merged = tokenize(left + right).filter((token) => token.kind !== "eof");
-    return merged.length === 2 && merged[0]?.lexeme === left && merged[1]?.lexeme === right;
-  } catch {
-    return false;
-  }
-}

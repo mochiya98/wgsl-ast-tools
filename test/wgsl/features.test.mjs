@@ -53,7 +53,7 @@ fn fs_main() -> @location(0) vec4f { return vec4f(1.0); }`,
     assert.equal(ast.overrides.length, 1);
     assert.equal(
       reparses(source),
-      "alias V=vec4<f32>;@id(1)override scale:f32=2.0;const c:bool=true;const_assert c;",
+      "alias V=vec4<f32>;@id(1)override scale:f32=2.0;const c:bool=true;",
     );
   });
 
@@ -68,7 +68,7 @@ fn fs_main() -> @location(0) vec4f { return vec4f(1.0); }`,
   });
 
   test("keeps minified Module derived arrays indexed to declarations", () => {
-    const res = minify("fn f(long_name:i32){let local=long_name;}");
+    const res = minify("fn f(long_name:i32){let local=long_name;}", { removeUnused: false });
     assert.equal(res.code, "fn f(a:i32){let b=a;}");
     assert.equal(res.ast.declarations[0], res.ast.functions[0]);
     assert.equal(res.ast.functions[0].params[0].name, "a");
@@ -131,7 +131,7 @@ fn fs_main() -> @location(0) vec4f { return vec4f(1.0); }`,
 
   test("reuses short local names only in disjoint lexical scopes", () => {
     const source = `fn f(){ { let alpha=1; let beta=alpha; } { let gamma=2; let delta=gamma; } } fn g(long_name:i32)->i32 { let another=long_name; return another; }`;
-    const res = minify(source);
+    const res = minify(source, { removeUnused: false });
     parse(res.code);
     assert.equal(
       res.code,
@@ -147,7 +147,7 @@ fn fs_main() -> @location(0) vec4f { return vec4f(1.0); }`,
 
   test("normalizes numeric literal spellings without changing suffixes", () => {
     const source = `fn f() { let a = 0x0000000Fu; let b = 0b1010; let c = 0001.5000e+003f; let d = 000.5000h; }`;
-    const res = minify(source, { renameLocals: false });
+    const res = minify(source, { renameLocals: false, removeUnused: false });
     parse(res.code);
     assert.equal(
       res.code,
@@ -165,7 +165,7 @@ fn fs_main() -> @location(0) vec4f { return vec4f(1.0); }`,
       let c = 1 / 0;
     }
   `;
-    const res = minify(source, { renameLocals: false });
+    const res = minify(source, { renameLocals: false, removeUnused: false });
     parse(res.code);
     assert.equal(
       res.code,
@@ -176,7 +176,7 @@ fn fs_main() -> @location(0) vec4f { return vec4f(1.0); }`,
 
   test("can disable constant folding", () => {
     const source = `fn f() { let value = 1 + 2; }`;
-    const res = minify(source, { renameLocals: false, foldConstants: false });
+    const res = minify(source, { renameLocals: false, foldConstants: false, removeUnused: false });
     parse(res.code);
     assert.equal(res.code, "fn f(){let value=1+2;}");
     assert.equal(res.plan.foldedConstants, 0);
@@ -205,6 +205,24 @@ fn fs_main() -> @location(0) vec4f { return vec4f(1.0); }`,
     assert.match(out, /loop\{/);
     assert.match(out, /continuing\{/);
     assert.match(out, /break if/);
+  });
+
+  test("supports for-header let/const declarations and member callees", () => {
+    const module = parse(`
+      fn f(obj: Obj) {
+        for (let i = 0; i < 2; i = i + 1) {}
+        for (const limit = 2; limit > 0;) {}
+        obj.method(1);
+      }
+    `);
+
+    const compact = encode(module, { minify: true }).trim();
+    assert.match(compact, /for\(let i=0;i<2;i=i\+1\)\{\}/);
+    assert.match(compact, /for\(const limit=2;limit>0;\)\{\}/);
+    assert.match(compact, /obj\.method\(1\);/);
+
+    const pretty = encode(module);
+    assert.match(pretty, /for\(let i=0;i < 2;i=i\+1\) \{\}/);
   });
 
   test("handles for loops", () => {

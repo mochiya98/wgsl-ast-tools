@@ -15,6 +15,8 @@ class MinifyOptionsForm {
     this.parensEl = getRequiredElement(this.document, "opt-parens");
     this.literalsEl = getRequiredElement(this.document, "opt-literals");
     this.foldEl = getRequiredElement(this.document, "opt-fold");
+    this.unusedEl = getRequiredElement(this.document, "opt-unused");
+    this.keepTopLevelEl = getRequiredElement(this.document, "opt-keep-top-level");
     this.fallbackEl = getRequiredElement(this.document, "opt-fallback");
   }
 
@@ -30,6 +32,8 @@ class MinifyOptionsForm {
       removeRedundantParens: this.parensEl.checked,
       normalizeLiterals: this.literalsEl.checked,
       foldConstants: this.foldEl.checked,
+      removeUnused: this.unusedEl.checked,
+      keepTopLevelUnused: this.keepTopLevelEl.checked,
       fallbackToTokenMinify: this.fallbackEl.checked,
     };
   }
@@ -40,6 +44,8 @@ class MinifyOptionsForm {
       this.parensEl,
       this.literalsEl,
       this.foldEl,
+      this.unusedEl,
+      this.keepTopLevelEl,
       this.fallbackEl,
     ];
   }
@@ -216,6 +222,7 @@ export class PlaygroundApp {
         `${result.plan.removedRedundantParens} parens removed`,
         `${result.plan.normalizedLiterals} literals normalized`,
         `${result.plan.foldedConstants} constants folded`,
+        `${result.plan.removedUnused} unused removed`,
       ];
       this.outputView.setStatus("ok", "Minified — " + stats.join(" · "));
       this.astTreeView.render(result.ast);

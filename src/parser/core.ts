@@ -1,50 +1,34 @@
 import type { Module } from "../ast.js";
 import { emptyModule } from "../ast.js";
+import { MODULE_DECL_LIST_BY_KIND } from "../ast-schema.js";
 import type { Token } from "../lexer.js";
+import { parseDeclaration } from "./declarations.js";
+import { isAtEnd, match } from "./tokens.js";
 
-export class Parser {
+export interface ParserContext {
   tokens: Token[];
-  current = 0;
-  inForHeader = false;
+  current: number;
+  virtualTokens: Token[];
+  previousToken?: Token;
+}
 
-  constructor(tokens: Token[]) {
-    this.tokens = tokens.slice();
-  }
+export function createParserContext(tokens: readonly Token[]): ParserContext {
+  return {
+    tokens: tokens.slice(),
+    current: 0,
+    virtualTokens: [],
+  };
+}
 
-  parse(): Module {
-    const module = emptyModule();
-    while (!this.isAtEnd()) {
-      while (this.match(";")) undefined;
-      if (this.isAtEnd()) break;
-      const decl = this.declaration();
-      module.declarations.push(decl);
-      switch (decl.kind) {
-        case "EnableDecl":
-          module.enables.push(decl);
-          break;
-        case "DiagnosticDecl":
-          module.diagnostics.push(decl);
-          break;
-        case "StructDecl":
-          module.structs.push(decl);
-          break;
-        case "FunctionDecl":
-          module.functions.push(decl);
-          break;
-        case "VarDecl":
-          module.globalVars.push(decl);
-          break;
-        case "LexicalDecl":
-          module.values.push(decl);
-          break;
-        case "AliasDecl":
-          module.aliases.push(decl);
-          break;
-        case "OverrideDecl":
-          module.overrides.push(decl);
-          break;
-      }
-    }
-    return module;
+export function parseTranslationUnit(p: ParserContext): Module {
+  const module = emptyModule();
+  while (!isAtEnd(p)) {
+    while (match(p, ";")) undefined;
+    if (isAtEnd(p)) break;
+    const decl = parseDeclaration(p);
+    module.declarations.push(decl);
+    const list = MODULE_DECL_LIST_BY_KIND[decl.kind];
+    if (list) module[list].push(decl as never);
   }
+  return module;
 }

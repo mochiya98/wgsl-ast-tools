@@ -1,10 +1,67 @@
-import type { Expr, Module } from "../ast.js";
-import { walkModule } from "../walk.js";
+import type { Expr, Module, Stmt, TypeNode } from "../ast.js";
+import type { AstChildSpec } from "../ast-schema.js";
+import {
+  normalizeNumericLiteral,
+  parseIntegerLiteralValue,
+  scanNumericLiteral,
+} from "../internal/numeric-literal.js";
+import {
+  createScopedWalkVisitor,
+  ScopedBindings,
+  type ScopeReason,
+} from "../scoped-walk.js";
+import {
+  deriveExpressionContext,
+  type SemanticExpressionContext,
+} from "../semantic-walk.js";
+import { isExprNode, walk, type WalkEdgeContext } from "../walk.js";
 
+type ConstBindingState =
+  | { kind: "constant"; value: ConstValue }
+  | { kind: "shadowed" };
+
+class ConstScope extends ScopedBindings<ConstBindingState> {
+  child(): ConstScope {
+    return new ConstScope(this);
+  }
+
+  setConstant(name: string, value: ConstValue): void {
+    this.set(name, { kind: "constant", value });
+  }
+
+  shadow(name: string): void {
+    this.set(name, { kind: "shadowed" });
+  }
+}
+
+type ConstBinding = Extract<ConstBindingState, { kind: "constant" }>;
+
+class ResolvingConstScope extends ConstScope {
+  constructor(
+    parent: ConstScope,
+    private readonly resolveBinding: (name: string) => ConstBinding | undefined,
+  ) {
+    super(parent);
+  }
+
+  override lookup(name: string): ConstBindingState | undefined {
+    return this.resolveBinding(name);
+  }
+}
 type BoolValue = { kind: "bool"; value: boolean };
 type IntValue = { kind: "int"; value: bigint; suffix: string };
 type ConstValue = BoolValue | IntValue;
-type FoldableExpr = Extract<Expr, { kind: "LiteralExpr" | "ParenExpr" | "UnaryExpr" | "BinaryExpr" }>;
+type FoldableExpr = Extract<
+  Expr,
+  {
+    kind:
+      | "IdentExpr"
+      | "LiteralExpr"
+      | "ParenExpr"
+      | "UnaryExpr"
+      | "BinaryExpr";
+  }
+>;
 
 const INTEGER_SUFFIX = /(lu|li|u|i)$/;
 const FLOAT_SUFFIX = /(lf|f|h)$/;
@@ -16,14 +73,27 @@ const INT_SUFFIX_LIMITS: Record<string, { min: bigint; max: bigint }> = {
   lu: { min: 0n, max: (1n << 64n) - 1n },
 };
 
-const BOOL_BINARY_OPS: Record<string, (left: boolean, right: boolean) => boolean> = {
+const INT_TYPE_SUFFIXES: Record<string, string> = {
+  i32: "i",
+  u32: "u",
+  i64: "li",
+  u64: "lu",
+};
+
+const BOOL_BINARY_OPS: Record<
+  string,
+  (left: boolean, right: boolean) => boolean
+> = {
   "&&": (left, right) => left && right,
   "||": (left, right) => left || right,
   "==": (left, right) => left === right,
   "!=": (left, right) => left !== right,
 };
 
-const INT_COMPARISON_OPS: Record<string, (left: bigint, right: bigint) => boolean> = {
+const INT_COMPARISON_OPS: Record<
+  string,
+  (left: bigint, right: bigint) => boolean
+> = {
   "==": (left, right) => left === right,
   "!=": (left, right) => left !== right,
   "<": (left, right) => left < right,
@@ -32,7 +102,10 @@ const INT_COMPARISON_OPS: Record<string, (left: bigint, right: bigint) => boolea
   ">=": (left, right) => left >= right,
 };
 
-const INT_BINARY_OPS: Record<string, (left: bigint, right: bigint) => bigint | undefined> = {
+const INT_BINARY_OPS: Record<
+  string,
+  (left: bigint, right: bigint) => bigint | undefined
+> = {
   "+": (left, right) => left + right,
   "-": (left, right) => left - right,
   "*": (left, right) => left * right,
@@ -45,25 +118,231 @@ const INT_BINARY_OPS: Record<string, (left: bigint, right: bigint) => bigint | u
   ">>": (left, right) => (isSafeShiftAmount(right) ? left >> right : undefined),
 };
 
-export function foldConstantsModule(ast: Module): number {
-  let count = 0;
+type ExprContext = SemanticExpressionContext;
+type RemovableConditionContext = "if" | "while";
 
-  walkModule(ast, {
-    leaveExpr(expr) {
-      const folded = foldConstantExpr(expr);
-      if (!folded || !isShorterOrEqualFold(expr, folded)) return expr;
-      count++;
-      return folded;
+interface FoldConstantsOptions {
+  readonly allowLongerRemovableConditionFolds?: boolean;
+}
+
+interface ConstWalkScope {
+  bindings: ConstScope;
+  exprContext: ExprContext;
+  removableCondition: RemovableConditionContext | undefined;
+}
+
+export function foldConstantsModule(
+  ast: Module,
+  options: FoldConstantsOptions = {},
+): number {
+  const moduleScope = new ConstScope();
+  const globals = new GlobalConstResolver(ast, moduleScope);
+  globals.populate();
+
+  let count = 0;
+  const replace = (
+    ctx: { replace(node: Expr): void; scope: ConstWalkScope },
+    current: Expr,
+    next: Expr | undefined,
+  ): void => {
+    if (!next) return;
+    if (
+      !isRemovableConditionFold(ctx.scope, next, options) &&
+      !isShorterOrEqualFold(current, next)
+    )
+      return;
+    count++;
+    ctx.replace(next);
+  };
+
+  walk(
+    ast,
+    createScopedWalkVisitor<ConstWalkScope>(
+      {
+        createChildScope(parent, reason) {
+          return withBindings(
+            parent,
+            createConstChildScope(parent.bindings, reason),
+          );
+        },
+        declare(node, scope) {
+          if (node.kind === "Parameter" || node.kind === "VarDecl") {
+            scope.bindings.shadow(node.name);
+          } else if (node.kind === "LexicalDecl") {
+            updateLocalBinding(node, scope.bindings);
+          }
+        },
+      },
+      {
+        enter(_node, ctx) {
+          // Function and builtin names are encoded as the callee of CallExpr; do not
+          // replace those identifier references with constants.
+          if (ctx.role === "callee") ctx.skip();
+        },
+        edge(ctx, scoped) {
+          if (ctx.role !== "expr" && ctx.role !== "callee") return scoped;
+          return withExpressionEdgeContext(ctx, scoped);
+        },
+        leave(node, ctx) {
+          if (ctx.role !== "callee" && isExprNode(node)) {
+            if (
+              ctx.scope.exprContext === "value" &&
+              node.kind === "IdentExpr"
+            ) {
+              replace(ctx, node, constExprForBinding(node, ctx.scope.bindings));
+              return;
+            }
+            replace(ctx, node, foldConstantExpr(node, ctx.scope.bindings));
+          }
+        },
+      },
+    ),
+    {
+      scope: {
+        bindings: moduleScope,
+        exprContext: "value",
+        removableCondition: undefined,
+      } satisfies ConstWalkScope,
     },
-  });
+  );
 
   return count;
 }
 
-function foldConstantExpr(expr: Expr): Expr | undefined {
+function createConstChildScope(
+  parent: ConstScope,
+  reason: ScopeReason,
+): ConstScope {
+  return parent.child();
+}
+
+export function childExprContext(
+  edge: AstChildSpec,
+  current: ExprContext,
+): ExprContext {
+  return deriveExpressionContext(edge, current);
+}
+
+function withBindings(
+  scope: ConstWalkScope,
+  bindings: ConstScope,
+): ConstWalkScope {
+  return {
+    ...scope,
+    bindings,
+    exprContext: "value",
+    removableCondition: undefined,
+  };
+}
+
+function withExpressionEdgeContext(
+  ctx: WalkEdgeContext<ConstWalkScope>,
+  scope: ConstWalkScope,
+): ConstWalkScope {
+  return {
+    ...scope,
+    exprContext: childExprContext(ctx.edgeMeta, ctx.scope.exprContext),
+    removableCondition: childRemovableConditionContext(ctx),
+  };
+}
+
+function childRemovableConditionContext(
+  ctx: WalkEdgeContext<ConstWalkScope>,
+): RemovableConditionContext | undefined {
+  const direct = removableConditionContextForEdge(ctx);
+  if (direct) return direct;
+  return ctx.scope.removableCondition &&
+    ctx.parent.kind === "ParenExpr" &&
+    ctx.field === "expr"
+    ? ctx.scope.removableCondition
+    : undefined;
+}
+
+function removableConditionContextForEdge(
+  ctx: WalkEdgeContext<ConstWalkScope>,
+): RemovableConditionContext | undefined {
+  if (ctx.role !== "expr" || ctx.field !== "condition") return undefined;
+  if (ctx.parent.kind === "IfStmt") return "if";
+  if (ctx.parent.kind === "WhileStmt") return "while";
+  return undefined;
+}
+
+class GlobalConstResolver {
+  private readonly declarations = new Map<
+    string,
+    Extract<Module["declarations"][number], { kind: "LexicalDecl" }>
+  >();
+  private readonly cache = new Map<string, ConstBinding | undefined>();
+  private readonly resolving = new Set<string>();
+
+  constructor(
+    module: Module,
+    private readonly scope: ConstScope,
+  ) {
+    for (const decl of module.declarations) {
+      if (decl.kind === "LexicalDecl" && decl.isConst)
+        this.declarations.set(decl.name, decl);
+    }
+  }
+
+  populate(): void {
+    for (const name of this.declarations.keys()) {
+      const binding = this.resolve(name);
+      if (binding) this.scope.setConstant(name, binding.value);
+    }
+  }
+
+  private resolve(name: string): ConstBinding | undefined {
+    if (this.cache.has(name)) return this.cache.get(name);
+    if (this.resolving.has(name)) return undefined;
+    const decl = this.declarations.get(name);
+    if (!decl) return undefined;
+
+    this.resolving.add(name);
+    const resolvingScope = new ResolvingConstScope(this.scope, (lookupName) =>
+      this.resolve(lookupName),
+    );
+    const value = typedConstValue(
+      constValue(decl.init, resolvingScope),
+      decl.type,
+    );
+    this.resolving.delete(name);
+
+    const binding: ConstBinding | undefined = value
+      ? { kind: "constant", value }
+      : undefined;
+    this.cache.set(name, binding);
+    return binding;
+  }
+}
+
+function updateLocalBinding(
+  decl: Extract<Stmt, { kind: "LexicalDecl" }>,
+  scope: ConstScope,
+): void {
+  if (!decl.isConst) {
+    scope.shadow(decl.name);
+    return;
+  }
+  const value = typedConstValue(constValue(decl.init, scope), decl.type);
+  if (value) scope.setConstant(decl.name, value);
+  else scope.shadow(decl.name);
+}
+
+function constExprForBinding(
+  expr: Extract<Expr, { kind: "IdentExpr" }>,
+  scope: ConstScope,
+): Expr | undefined {
+  const binding = scope.lookup(expr.name);
+  return binding?.kind === "constant"
+    ? constExpr(binding.value, expr)
+    : undefined;
+}
+
+function foldConstantExpr(expr: Expr, scope: ConstScope): Expr | undefined {
   switch (expr.kind) {
     case "UnaryExpr": {
-      const value = evalConstUnary(expr.op, constValue(expr.operand));
+      const value = evalConstUnary(expr.op, constValue(expr.operand, scope));
       if (!value) return undefined;
 
       const next = constExpr(value, expr);
@@ -72,8 +351,8 @@ function foldConstantExpr(expr: Expr): Expr | undefined {
     case "BinaryExpr": {
       const value = evalConstBinary(
         expr.op,
-        constValue(expr.left),
-        constValue(expr.right),
+        constValue(expr.left, scope),
+        constValue(expr.right, scope),
       );
       return value ? constExpr(value, expr) : undefined;
     }
@@ -82,22 +361,50 @@ function foldConstantExpr(expr: Expr): Expr | undefined {
   }
 }
 
-function constValue(expr: Expr): ConstValue | undefined {
+function constValue(expr: Expr, scope?: ConstScope): ConstValue | undefined {
   switch (expr.kind) {
     case "LiteralExpr":
       if (expr.literalKind === "bool") return boolValue(expr.value === "true");
       if (expr.literalKind !== "int") return undefined;
       return parseIntegerLiteral(expr.value);
+    case "IdentExpr": {
+      const binding = scope?.lookup(expr.name);
+      return binding?.kind === "constant" ? binding.value : undefined;
+    }
     case "ParenExpr":
-      return constValue(expr.expr);
+      return constValue(expr.expr, scope);
     case "UnaryExpr":
-      return evalConstUnary(expr.op, constValue(expr.operand));
+      return evalConstUnary(expr.op, constValue(expr.operand, scope));
+    case "BinaryExpr":
+      return evalConstBinary(
+        expr.op,
+        constValue(expr.left, scope),
+        constValue(expr.right, scope),
+      );
     default:
       return undefined;
   }
 }
 
-function evalConstUnary(op: string, value: ConstValue | undefined): ConstValue | undefined {
+function typedConstValue(
+  value: ConstValue | undefined,
+  type?: TypeNode,
+): ConstValue | undefined {
+  if (!value || !type) return value;
+  if (type.kind !== "NamedType" || type.typeParams.length > 0) return undefined;
+  if (type.name === "bool") return value.kind === "bool" ? value : undefined;
+
+  const suffix = INT_TYPE_SUFFIXES[type.name];
+  if (!suffix || value.kind !== "int") return undefined;
+  if (value.suffix !== "" && value.suffix !== suffix) return undefined;
+  if (!isIntegerInSuffixRange(value.value, suffix)) return undefined;
+  return intValue(value.value, suffix);
+}
+
+function evalConstUnary(
+  op: string,
+  value: ConstValue | undefined,
+): ConstValue | undefined {
   if (!value) return undefined;
   if (op === "!" && value.kind === "bool") return boolValue(!value.value);
   if (op === "-" && value.kind === "int" && !isUnsignedSuffix(value.suffix)) {
@@ -118,9 +425,14 @@ function evalConstBinary(
     return evalBool ? boolValue(evalBool(left.value, right.value)) : undefined;
   }
 
-  if (left.kind !== "int" || right.kind !== "int" || left.suffix !== right.suffix) {
+  if (left.kind !== "int" || right.kind !== "int") {
     return undefined;
   }
+
+  const operands = compatibleIntOperands(op, left, right);
+  if (!operands) return undefined;
+  left = operands.left;
+  right = operands.right;
 
   const compare = INT_COMPARISON_OPS[op];
   if (compare) return boolValue(compare(left.value, right.value));
@@ -135,10 +447,36 @@ function evalConstBinary(
   return intValue(value, left.suffix);
 }
 
+function compatibleIntOperands(
+  op: string,
+  left: IntValue,
+  right: IntValue,
+): { left: IntValue; right: IntValue } | undefined {
+  if (left.suffix === right.suffix) return { left, right };
+  if (op === "<<" || op === ">>") return undefined;
+
+  if (left.suffix === "")
+    return coerceAbstractInt(left, right.suffix)
+      ? { left: intValue(left.value, right.suffix), right }
+      : undefined;
+
+  if (right.suffix === "")
+    return coerceAbstractInt(right, left.suffix)
+      ? { left, right: intValue(right.value, left.suffix) }
+      : undefined;
+
+  return undefined;
+}
+
+function coerceAbstractInt(value: IntValue, suffix: string): boolean {
+  return value.suffix === "" && isIntegerInSuffixRange(value.value, suffix);
+}
+
 function parseIntegerLiteral(value: string): IntValue | undefined {
-  const { body, suffix } = splitNumericSuffix(value, INTEGER_SUFFIX);
-  const parsed = parseIntegerBody(body);
-  return parsed ? intValue(parsed.value, suffix) : undefined;
+  const scan = scanNumericLiteral(value, 0);
+  if (!scan || scan.length !== value.length) return undefined;
+  const parsed = parseIntegerLiteralValue(scan);
+  return parsed === undefined ? undefined : intValue(parsed, scan.suffix);
 }
 
 function boolValue(value: boolean): BoolValue {
@@ -156,14 +494,22 @@ function constExpr(value: ConstValue, like: Expr): Expr {
 }
 
 function boolLiteral(value: boolean, like: Expr): Expr {
-  const literal: Expr = { kind: "LiteralExpr", literalKind: "bool", value: value ? "true" : "false" };
+  const literal: Expr = {
+    kind: "LiteralExpr",
+    literalKind: "bool",
+    value: value ? "true" : "false",
+  };
   if (like.span) literal.span = like.span;
   return literal;
 }
 
 function intExpr(value: bigint, suffix: string, like: Expr): Expr {
   const abs = value < 0n ? -value : value;
-  const literal: Expr = { kind: "LiteralExpr", literalKind: "int", value: `${abs.toString(10)}${suffix}` };
+  const literal: Expr = {
+    kind: "LiteralExpr",
+    literalKind: "int",
+    value: `${abs.toString(10)}${suffix}`,
+  };
   if (like.span) literal.span = like.span;
   if (value >= 0n) return literal;
   const unary: Expr = { kind: "UnaryExpr", op: "-", operand: literal };
@@ -185,7 +531,10 @@ function isIntegerInSuffixRange(value: bigint, suffix: string): boolean {
   return value >= limits.min && value <= limits.max;
 }
 
-function isSameUnaryMinus(before: Extract<Expr, { kind: "UnaryExpr" }>, after: Expr): boolean {
+function isSameUnaryMinus(
+  before: Extract<Expr, { kind: "UnaryExpr" }>,
+  after: Expr,
+): boolean {
   return (
     before.op === "-" &&
     after.kind === "UnaryExpr" &&
@@ -197,12 +546,31 @@ function isSameUnaryMinus(before: Extract<Expr, { kind: "UnaryExpr" }>, after: E
   );
 }
 
+function isRemovableConditionFold(
+  scope: ConstWalkScope,
+  after: Expr,
+  options: FoldConstantsOptions,
+): boolean {
+  if (!options.allowLongerRemovableConditionFolds) return false;
+  if (!scope.removableCondition) return false;
+  if (after.kind !== "LiteralExpr" || after.literalKind !== "bool")
+    return false;
+
+  if (scope.removableCondition === "if") return true;
+  return after.value === "false";
+}
+
 function isShorterOrEqualFold(before: Expr, after: Expr): boolean {
-  return foldedExprLength(after as FoldableExpr) <= foldedExprLength(before as FoldableExpr);
+  return (
+    foldedExprLength(after as FoldableExpr) <=
+    foldedExprLength(before as FoldableExpr)
+  );
 }
 
 function foldedExprLength(expr: FoldableExpr): number {
   switch (expr.kind) {
+    case "IdentExpr":
+      return expr.name.length;
     case "LiteralExpr":
       return expr.value.length;
     case "ParenExpr":
@@ -210,18 +578,22 @@ function foldedExprLength(expr: FoldableExpr): number {
     case "UnaryExpr":
       return expr.op.length + foldedExprLength(expr.operand as FoldableExpr);
     case "BinaryExpr":
-      return foldedExprLength(expr.left as FoldableExpr) + expr.op.length + foldedExprLength(expr.right as FoldableExpr);
+      return (
+        foldedExprLength(expr.left as FoldableExpr) +
+        expr.op.length +
+        foldedExprLength(expr.right as FoldableExpr)
+      );
   }
 }
 
 export function normalizeLiteralsModule(ast: Module): number {
   let count = 0;
-  walkModule(ast, {
-    enterExpr(expr) {
-      if (expr.kind !== "LiteralExpr") return;
-      const next = normalizeLiteral(expr.value, expr.literalKind);
-      if (next !== expr.value) {
-        expr.value = next;
+  walk(ast, {
+    enter(node) {
+      if (node.kind !== "LiteralExpr") return;
+      const next = normalizeLiteral(node.value, node.literalKind);
+      if (next !== node.value) {
+        node.value = next;
         count++;
       }
     },
@@ -229,114 +601,21 @@ export function normalizeLiteralsModule(ast: Module): number {
   return count;
 }
 
-function normalizeLiteral(value: string, kind: "int" | "float" | "bool"): string {
-  if (kind === "bool") return value;
-  if (kind === "int") return normalizeIntLiteral(value);
-  return normalizeFloatLiteral(value);
-}
-
-function splitNumericSuffix(
+function normalizeLiteral(
   value: string,
-  suffixPattern: RegExp,
-): { body: string; suffix: string } {
-  const suffix = value.match(suffixPattern)?.[1] ?? "";
-  return {
-    body: suffix ? value.slice(0, -suffix.length) : value,
-    suffix,
-  };
-}
-
-function normalizeIntLiteral(value: string): string {
-  const { body, suffix } = splitNumericSuffix(value, INTEGER_SUFFIX);
-  const parsed = parseIntegerBody(body);
-  if (!parsed) return value;
-
-  const decimal = parsed.value.toString(10) + suffix;
-  const baseCandidate = parsed.prefix + parsed.digits.toLowerCase().replace(/^0+(?=[0-9a-f])/, "") + suffix;
-
-  return shortestLiteral(value, [decimal, baseCandidate]);
-}
-
-function parseIntegerBody(body: string): { value: bigint; prefix: string; digits: string } | undefined {
-  const lower = body.toLowerCase();
-  let prefix = "";
-  let digits = body;
-  let radix = 10n;
-  if (lower.startsWith("0x")) {
-    prefix = "0x";
-    digits = body.slice(2);
-    radix = 16n;
-  } else if (lower.startsWith("0b")) {
-    prefix = "0b";
-    digits = body.slice(2);
-    radix = 2n;
-  } else if (lower.startsWith("0o")) {
-    prefix = "0o";
-    digits = body.slice(2);
-    radix = 8n;
-  }
-  if (digits.length === 0) return undefined;
-  let value = 0n;
-  for (const ch of digits.toLowerCase()) {
-    const parsedDigit = parseInt(ch, 36);
-    if (Number.isNaN(parsedDigit)) return undefined;
-    const digit = BigInt(parsedDigit);
-    if (digit >= radix) return undefined;
-    value = value * radix + digit;
-  }
-  return { value, prefix, digits };
-}
-
-function normalizeFloatLiteral(value: string): string {
-  const { body, suffix } = splitNumericSuffix(value, FLOAT_SUFFIX);
-  if (/^0[xX]/.test(body)) return value;
-
-  const match = body.match(/^(\d*)(?:\.(\d*))?(?:[eE]([+-]?)(\d+))?$/);
-  if (!match) return value;
-  if (!body.includes(".") && !/[eE]/.test(body)) return value;
-
-  const hadDot = body.includes(".");
-  const hadExponent = /[eE]/.test(body);
-  let intPart = match[1]!;
-  let fracPart = match[2];
-  const expSign = match[3] ?? "";
-  let expDigits = match[4] ?? "";
-
-  intPart = intPart.replace(/^0+(?=\d)/, "");
-  if (intPart === "" && (fracPart === undefined || fracPart === "")) intPart = "0";
-  if (fracPart !== undefined) fracPart = fracPart.replace(/0+$/, "");
-  if (expDigits) expDigits = expDigits.replace(/^0+(?=\d)/, "");
-
-  const exponent = hadExponent ? `e${expSign === "-" ? "-" : ""}${expDigits || "0"}` : "";
-  let mantissa: string;
-
-  if (hadExponent) {
-    if (fracPart && fracPart.length > 0) mantissa = `${intPart || "0"}.${fracPart}`;
-    else mantissa = intPart || "0";
-  } else {
-    const fraction = fracPart && fracPart.length > 0 ? fracPart : "0";
-    if ((intPart === "0" || intPart === "") && fraction !== "0") mantissa = `.${fraction}`;
-    else mantissa = `${intPart || "0"}.${fraction}`;
-  }
-
-  return shortestLiteral(value, [`${mantissa}${exponent}${suffix}`]);
-}
-
-function shortestLiteral(original: string, candidates: string[]): string {
-  let best = original;
-  for (const candidate of candidates) {
-    if (candidate.length < best.length || (candidate.length === best.length && candidate < best)) best = candidate;
-  }
-  return best;
+  kind: "int" | "float" | "bool",
+): string {
+  if (kind === "bool") return value;
+  return normalizeNumericLiteral(value);
 }
 
 export function removeParensModule(ast: Module): number {
   let count = 0;
-  walkModule(ast, {
-    leaveExpr(expr) {
-      if (expr.kind !== "ParenExpr") return expr;
+  walk(ast, {
+    leave(node, ctx) {
+      if (node.kind !== "ParenExpr") return;
       count++;
-      return expr.expr;
+      ctx.replace(node.expr);
     },
   });
   return count;

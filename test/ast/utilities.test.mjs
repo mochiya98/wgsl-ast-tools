@@ -9,6 +9,7 @@ import {
   parse,
   reindexModule,
 } from "../../dist/es/index.js";
+import { ScopedBindings } from "../../dist/es/scoped-walk.js";
 
 describe("AST utilities and manual AST encoding", () => {
   test("reindexes const_assert declarations and rejects unknown AST kinds", () => {
@@ -17,7 +18,8 @@ describe("AST utilities and manual AST encoding", () => {
 
     const res = minify(module);
     assert.equal(res.mode, "ast");
-    assert.equal(res.code, "const_assert true;");
+    assert.equal(res.code, "");
+    assert.equal(res.plan.removedUnused, 1);
 
     assert.deepEqual(collectMinifyPlan(emptyModule()).renames, []);
     assert.throws(
@@ -116,5 +118,20 @@ describe("AST utilities and manual AST encoding", () => {
     const ast = reindexModule({ ...emptyModule(), declarations });
     const res = minify(ast, { renameLocals: false });
     assert.ok(res.plan.normalizedLiterals >= 1);
+  });
+
+  test("resolves scoped bindings from nearest lexical scope", () => {
+    const root = new ScopedBindings();
+    root.set("shared", "root");
+    root.set("rootOnly", 1);
+
+    const child = root.child();
+    child.set("shared", "child");
+
+    assert.equal(root.hasLocal("shared"), true);
+    assert.equal(child.hasLocal("rootOnly"), false);
+    assert.equal(child.lookup("shared"), "child");
+    assert.equal(child.lookup("rootOnly"), 1);
+    assert.equal(child.lookup("missing"), undefined);
   });
 });

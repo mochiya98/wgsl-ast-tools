@@ -32,7 +32,8 @@ const program = ts.createProgram(sourceFiles, {
 
 const items = [];
 for (const sourceFile of program.getSourceFiles()) {
-  if (!sourceFile.fileName.startsWith(srcDir) || sourceFile.isDeclarationFile) continue;
+  if (!sourceFile.fileName.startsWith(srcDir) || sourceFile.isDeclarationFile)
+    continue;
   collectDocumentedItems(sourceFile, items);
 }
 
@@ -49,7 +50,9 @@ for (const item of items) {
 const html = renderPage(items, linkTargets);
 await mkdir(path.dirname(outFile), { recursive: true });
 await writeFile(outFile, html, "utf8");
-console.log(`Generated ${path.relative(rootDir, outFile)} with ${items.length} documented items.`);
+console.log(
+  `Generated ${path.relative(rootDir, outFile)} with ${items.length} documented items.`,
+);
 
 async function listTypeScriptFiles(dir) {
   const entries = await readdir(dir, { withFileTypes: true });
@@ -57,8 +60,12 @@ async function listTypeScriptFiles(dir) {
   for (const entry of entries) {
     const fullPath = path.join(dir, entry.name);
     if (entry.isDirectory()) {
-      files.push(...await listTypeScriptFiles(fullPath));
-    } else if (entry.isFile() && fullPath.endsWith(".ts") && !fullPath.endsWith(".d.ts")) {
+      files.push(...(await listTypeScriptFiles(fullPath)));
+    } else if (
+      entry.isFile() &&
+      fullPath.endsWith(".ts") &&
+      !fullPath.endsWith(".d.ts")
+    ) {
       files.push(fullPath);
     }
   }
@@ -69,19 +76,21 @@ function collectDocumentedItems(sourceFile, out) {
   for (const statement of sourceFile.statements) {
     if (ts.isVariableStatement(statement)) {
       if (!isExported(statement)) continue;
-      const doc = getDoc(statement);
+      const doc = getDoc(statement, sourceFile);
       for (const declaration of statement.declarationList.declarations) {
         if (!ts.isIdentifier(declaration.name)) continue;
-        const declarationDoc = getDoc(declaration) ?? doc;
+        const declarationDoc = getDoc(declaration, sourceFile) ?? doc;
         if (!declarationDoc) continue;
-        out.push(createItem(sourceFile, statement, declaration, declarationDoc));
+        out.push(
+          createItem(sourceFile, statement, declaration, declarationDoc),
+        );
       }
       continue;
     }
 
     if (!declarationKinds.has(statement.kind)) continue;
     if (!isExported(statement)) continue;
-    const doc = getDoc(statement);
+    const doc = getDoc(statement, sourceFile);
     if (!doc) continue;
     out.push(createItem(sourceFile, statement, statement, doc));
   }
@@ -92,9 +101,12 @@ function createItem(sourceFile, statement, declaration, doc) {
   const modulePath = normalizePath(path.relative(srcDir, sourceFile.fileName));
   const moduleName = modulePath.replace(/\.ts$/, "");
   const id = slug(`${moduleName}-${name}`);
-  const position = sourceFile.getLineAndCharacterOfPosition(declaration.getStart(sourceFile, false));
+  const position = sourceFile.getLineAndCharacterOfPosition(
+    declaration.getStart(sourceFile, false),
+  );
   const kind = getItemKind(statement, declaration);
   const signature = getSignature(sourceFile, statement, declaration);
+  const signatureLinks = collectTypeReferenceNames(declaration, sourceFile);
   const members = collectMembers(sourceFile, declaration, id);
   return {
     id,
@@ -107,12 +119,17 @@ function createItem(sourceFile, statement, declaration, doc) {
     line: position.line + 1,
     doc,
     signature,
+    signatureLinks,
     members,
   };
 }
 
 function isExported(node) {
-  return Boolean(node.modifiers?.some((modifier) => modifier.kind === ts.SyntaxKind.ExportKeyword));
+  return Boolean(
+    node.modifiers?.some(
+      (modifier) => modifier.kind === ts.SyntaxKind.ExportKeyword,
+    ),
+  );
 }
 
 function getDeclarationName(node, sourceFile) {
@@ -121,7 +138,8 @@ function getDeclarationName(node, sourceFile) {
 }
 
 function getItemKind(statement, declaration) {
-  if (ts.isVariableStatement(statement)) return isFunctionLikeVariable(declaration) ? "function" : "constant";
+  if (ts.isVariableStatement(statement))
+    return isFunctionLikeVariable(declaration) ? "function" : "constant";
   if (ts.isInterfaceDeclaration(declaration)) return "interface";
   if (ts.isTypeAliasDeclaration(declaration)) return "type";
   if (ts.isFunctionDeclaration(declaration)) return "function";
@@ -131,14 +149,21 @@ function getItemKind(statement, declaration) {
 }
 
 function isFunctionLikeVariable(declaration) {
-  return ts.isVariableDeclaration(declaration) &&
-    (ts.isArrowFunction(declaration.initializer) || ts.isFunctionExpression(declaration.initializer));
+  return (
+    ts.isVariableDeclaration(declaration) &&
+    (ts.isArrowFunction(declaration.initializer) ||
+      ts.isFunctionExpression(declaration.initializer))
+  );
 }
 
 function getDisplayTitle(sourceFile, declaration, kind) {
   if (kind !== "function") return undefined;
-  if (ts.isFunctionDeclaration(declaration)) return compactFunctionTitle(sourceFile, declaration.name, declaration);
-  if (ts.isVariableDeclaration(declaration) && ts.isIdentifier(declaration.name)) {
+  if (ts.isFunctionDeclaration(declaration))
+    return compactFunctionTitle(sourceFile, declaration.name, declaration);
+  if (
+    ts.isVariableDeclaration(declaration) &&
+    ts.isIdentifier(declaration.name)
+  ) {
     const fn = declaration.initializer;
     if (fn && (ts.isArrowFunction(fn) || ts.isFunctionExpression(fn))) {
       return compactFunctionTitle(sourceFile, declaration.name, fn);
@@ -149,8 +174,12 @@ function getDisplayTitle(sourceFile, declaration, kind) {
 
 function compactFunctionTitle(sourceFile, nameNode, fn) {
   const name = nameNode?.getText(sourceFile) ?? "default";
-  const typeParams = fn.typeParameters?.map((param) => param.getText(sourceFile)).join(", ");
-  const params = fn.parameters.map((param) => param.getText(sourceFile)).join(", ");
+  const typeParams = fn.typeParameters
+    ?.map((param) => param.getText(sourceFile))
+    .join(", ");
+  const params = fn.parameters
+    .map((param) => param.getText(sourceFile))
+    .join(", ");
   const returnType = fn.type ? `: ${fn.type.getText(sourceFile)}` : "";
   return `${name}${typeParams ? `<${typeParams}>` : ""}(${params})${returnType}`;
 }
@@ -158,67 +187,97 @@ function compactFunctionTitle(sourceFile, nameNode, fn) {
 function getTocTitle(sourceFile, declaration, kind) {
   if (kind !== "function") return undefined;
   const name = getDeclarationName(declaration, sourceFile);
-  return `${name}()`;
+  return `${name}(${hasFunctionParameters(declaration) ? "..." : ""})`;
 }
 
-function getDoc(node) {
+function hasFunctionParameters(declaration) {
+  if (ts.isFunctionDeclaration(declaration))
+    return declaration.parameters.length > 0;
+  if (ts.isVariableDeclaration(declaration)) {
+    const fn = declaration.initializer;
+    return Boolean(
+      fn &&
+      (ts.isArrowFunction(fn) || ts.isFunctionExpression(fn)) &&
+      fn.parameters.length > 0,
+    );
+  }
+  return false;
+}
+
+function getDoc(node, sourceFile) {
   const docs = node.jsDoc;
   if (!docs || docs.length === 0) return undefined;
   const latest = docs[docs.length - 1];
   const tags = Array.from(latest.tags ?? []);
   return {
-    summary: normalizeDocText(commentToText(latest.comment)),
+    summary: normalizeDocText(commentToText(latest.comment, sourceFile)),
     params: tags
-      .filter((tag) => tagName(tag) === "param")
+      .filter((tag) => tagName(tag, sourceFile) === "param")
       .map((tag) => ({
-        name: safeNodeText(tag.name),
-        text: normalizeTagText(commentToText(tag.comment)),
+        name: safeNodeText(tag.name, sourceFile),
+        text: normalizeTagText(commentToText(tag.comment, sourceFile)),
       })),
     returns: tags
-      .filter((tag) => tagName(tag) === "returns" || tagName(tag) === "return")
-      .map((tag) => normalizeTagText(commentToText(tag.comment)))
+      .filter(
+        (tag) =>
+          tagName(tag, sourceFile) === "returns" ||
+          tagName(tag, sourceFile) === "return",
+      )
+      .map((tag) => normalizeTagText(commentToText(tag.comment, sourceFile)))
       .filter(Boolean),
     throws: tags
-      .filter((tag) => tagName(tag) === "throws" || tagName(tag) === "exception")
-      .map((tag) => normalizeTagText(commentToText(tag.comment)))
+      .filter(
+        (tag) =>
+          tagName(tag, sourceFile) === "throws" ||
+          tagName(tag, sourceFile) === "exception",
+      )
+      .map((tag) => normalizeTagText(commentToText(tag.comment, sourceFile)))
       .filter(Boolean),
     examples: tags
-      .filter((tag) => tagName(tag) === "example")
-      .map((tag) => normalizeDocText(commentToText(tag.comment)))
+      .filter((tag) => tagName(tag, sourceFile) === "example")
+      .map((tag) => normalizeDocText(commentToText(tag.comment, sourceFile)))
       .filter(Boolean),
   };
 }
 
-function commentToText(comment) {
+function commentToText(comment, sourceFile) {
   if (!comment) return "";
   if (typeof comment === "string") return comment;
-  if (Array.isArray(comment)) return comment.map(commentToText).join("");
+  if (Array.isArray(comment))
+    return comment.map((part) => commentToText(part, sourceFile)).join("");
   if (isJSDocLinkNode(comment)) {
-    const name = safeNodeText(comment.name);
+    const name = safeNodeText(comment.name, sourceFile);
     const label = typeof comment.text === "string" ? comment.text.trim() : "";
     return `{@link ${name}${label ? ` ${label}` : ""}}`;
   }
   if (typeof comment.text === "string") return comment.text;
   if (typeof comment.getText === "function") {
-    const sourceFile = comment.getSourceFile?.();
-    if (sourceFile?.text) return comment.getText(sourceFile);
+    const commentSourceFile = sourceFile ?? comment.getSourceFile?.();
+    if (commentSourceFile?.text) return comment.getText(commentSourceFile);
   }
   return String(comment);
 }
 
 function isJSDocLinkNode(node) {
-  return node.kind === ts.SyntaxKind.JSDocLink ||
+  return (
+    node.kind === ts.SyntaxKind.JSDocLink ||
     node.kind === ts.SyntaxKind.JSDocLinkCode ||
-    node.kind === ts.SyntaxKind.JSDocLinkPlain;
+    node.kind === ts.SyntaxKind.JSDocLinkPlain
+  );
 }
 
-function safeNodeText(node) {
+function safeNodeText(node, sourceFile) {
   if (!node) return "";
   if (typeof node.escapedText === "string") return node.escapedText;
   if (typeof node.text === "string") return node.text;
   if (typeof node.getText === "function") {
-    const sourceFile = node.getSourceFile?.();
-    if (sourceFile?.text) return node.getText(sourceFile);
+    const nodeSourceFile = sourceFile ?? node.getSourceFile?.();
+    if (nodeSourceFile?.text) return node.getText(nodeSourceFile);
+  }
+  if (node.left && node.right) {
+    const left = safeNodeText(node.left, sourceFile);
+    const right = safeNodeText(node.right, sourceFile);
+    if (left && right) return `${left}.${right}`;
   }
   return String(node);
 }
@@ -234,51 +293,104 @@ function normalizeTagText(text) {
   return normalizeDocText(text).replace(/^-\s*/, "");
 }
 
-function tagName(tag) {
-  return safeNodeText(tag.tagName);
+function tagName(tag, sourceFile) {
+  return safeNodeText(tag.tagName, sourceFile);
 }
 
 function collectMembers(sourceFile, declaration, parentId) {
   if (!declaration.members) return [];
   const members = [];
   for (const member of declaration.members) {
-    const name = member.name?.getText(sourceFile)?.replace(/^['\"]|['\"]$/g, "") ?? undefined;
+    const name =
+      member.name?.getText(sourceFile)?.replace(/^['\"]|['\"]$/g, "") ??
+      undefined;
     if (!name) continue;
-    const doc = getDoc(member);
+    const doc = getDoc(member, sourceFile);
     members.push({
       id: `${parentId}-${slug(name)}`,
       name,
       doc,
       signature: memberSignature(sourceFile, member),
+      signatureLinks: collectTypeReferenceNames(member, sourceFile),
     });
   }
   return members;
 }
 
+function collectTypeReferenceNames(node, sourceFile) {
+  const names = new Set();
+  visit(node);
+  return names;
+
+  function visit(current) {
+    if (ts.isTypeReferenceNode(current)) {
+      addEntityName(current.typeName);
+    } else if (ts.isExpressionWithTypeArguments(current)) {
+      addExpressionName(current.expression);
+    } else if (ts.isImportTypeNode(current) && current.qualifier) {
+      addEntityName(current.qualifier);
+    }
+    ts.forEachChild(current, visit);
+  }
+
+  function addEntityName(name) {
+    const fullName = name.getText(sourceFile);
+    names.add(fullName);
+    const last = fullName.split(".").pop();
+    if (last) names.add(last);
+  }
+
+  function addExpressionName(expression) {
+    const fullName = expression.getText(sourceFile);
+    names.add(fullName);
+    const last = fullName.split(".").pop();
+    if (last) names.add(last);
+  }
+}
+
 function getSignature(sourceFile, statement, declaration) {
-  if (ts.isVariableStatement(statement) && ts.isVariableDeclaration(declaration)) {
+  if (
+    ts.isVariableStatement(statement) &&
+    ts.isVariableDeclaration(declaration)
+  ) {
     return variableSignature(sourceFile, statement, declaration);
   }
-  if (ts.isFunctionDeclaration(declaration)) return functionSignature(sourceFile, declaration);
-  if (ts.isClassDeclaration(declaration)) return classSignature(sourceFile, declaration);
-  if (ts.isInterfaceDeclaration(declaration)) return interfaceSignature(sourceFile, declaration);
-  return printer.printNode(ts.EmitHint.Unspecified, declaration, sourceFile).trim();
+  if (ts.isFunctionDeclaration(declaration))
+    return functionSignature(sourceFile, declaration);
+  if (ts.isClassDeclaration(declaration))
+    return classSignature(sourceFile, declaration);
+  if (ts.isInterfaceDeclaration(declaration))
+    return interfaceSignature(sourceFile, declaration);
+  return printer
+    .printNode(ts.EmitHint.Unspecified, declaration, sourceFile)
+    .trim();
 }
 
 function variableSignature(sourceFile, statement, declaration) {
   const name = declaration.name.getText(sourceFile);
   const exported = isExported(statement) ? "export " : "";
-  const variableKeyword = flagsToVariableKeyword(statement.declarationList.flags);
-  const type = declaration.type ? `: ${declaration.type.getText(sourceFile)}` : "";
+  const variableKeyword = flagsToVariableKeyword(
+    statement.declarationList.flags,
+  );
+  const type = declaration.type
+    ? `: ${declaration.type.getText(sourceFile)}`
+    : "";
   if (declaration.initializer && ts.isArrowFunction(declaration.initializer)) {
     const arrow = declaration.initializer;
-    const params = arrow.parameters.map((param) => param.getText(sourceFile)).join(", ");
+    const params = arrow.parameters
+      .map((param) => param.getText(sourceFile))
+      .join(", ");
     const returnType = arrow.type ? `: ${arrow.type.getText(sourceFile)}` : "";
     return `${exported}${variableKeyword} ${name}${type} = (${params})${returnType} => ...;`;
   }
-  if (declaration.initializer && ts.isFunctionExpression(declaration.initializer)) {
+  if (
+    declaration.initializer &&
+    ts.isFunctionExpression(declaration.initializer)
+  ) {
     const fn = declaration.initializer;
-    const params = fn.parameters.map((param) => param.getText(sourceFile)).join(", ");
+    const params = fn.parameters
+      .map((param) => param.getText(sourceFile))
+      .join(", ");
     const returnType = fn.type ? `: ${fn.type.getText(sourceFile)}` : "";
     return `${exported}${variableKeyword} ${name}${type} = function (${params})${returnType} { ... };`;
   }
@@ -294,7 +406,9 @@ function flagsToVariableKeyword(flags) {
 function functionSignature(sourceFile, declaration) {
   const text = declaration.getText(sourceFile);
   if (!declaration.body) return text.trim();
-  const bodyStart = declaration.body.getStart(sourceFile, false) - declaration.getStart(sourceFile, false);
+  const bodyStart =
+    declaration.body.getStart(sourceFile, false) -
+    declaration.getStart(sourceFile, false);
   return `${text.slice(0, bodyStart).trim()};`;
 }
 
@@ -305,9 +419,9 @@ function classSignature(sourceFile, declaration) {
 }
 
 function interfaceSignature(sourceFile, declaration) {
-  const typeParams = declaration.typeParameters?.map((param) => param.getText(sourceFile)).join(", ");
-  const heritage = declaration.heritageClauses?.map((clause) => clause.getText(sourceFile)).join(" ");
-  return `export interface ${declaration.name.getText(sourceFile)}${typeParams ? `<${typeParams}>` : ""}${heritage ? ` ${heritage}` : ""}`;
+  return printer
+    .printNode(ts.EmitHint.Unspecified, declaration, sourceFile)
+    .trim();
 }
 
 function memberSignature(sourceFile, member) {
@@ -357,25 +471,50 @@ function renderPage(items, linkTargets) {
 
 function createReferenceGroups(items) {
   return [
-    { title: "Functions", items: items.filter((item) => item.kind === "function") },
-    { title: "Declarations", items: items.filter((item) => item.kind !== "function") },
-  ].filter((group) => group.items.length > 0).map((group) => ({
-    ...group,
-    modules: groupBy(group.items, (item) => item.moduleName),
-  }));
+    {
+      key: "functions-and-classes",
+      title: "API",
+      items: items.filter(isFunctionOrClassItem),
+    },
+    {
+      key: "declarations",
+      title: "Declarations",
+      items: items.filter((item) => !isFunctionOrClassItem(item)),
+    },
+  ]
+    .filter((group) => group.items.length > 0)
+    .map((group) => ({
+      ...group,
+      modules: groupBy(group.items, (item) => item.moduleName),
+    }));
+}
+
+function isFunctionOrClassItem(item) {
+  return item.kind === "function" || item.kind === "class";
 }
 
 function compareItemsForReference(left, right) {
-  const leftGroup = left.kind === "function" ? 0 : 1;
-  const rightGroup = right.kind === "function" ? 0 : 1;
+  const leftGroup = isFunctionOrClassItem(left) ? 0 : 1;
+  const rightGroup = isFunctionOrClassItem(right) ? 0 : 1;
   if (leftGroup !== rightGroup) return leftGroup - rightGroup;
-  const fileOrder = left.modulePath.localeCompare(right.modulePath);
-  if (fileOrder !== 0) return fileOrder;
+  const moduleOrder = compareReferenceNames(left.moduleName, right.moduleName);
+  if (moduleOrder !== 0) return moduleOrder;
+  const nameOrder = compareReferenceNames(left.name, right.name);
+  if (nameOrder !== 0) return nameOrder;
   return left.line - right.line;
+}
+
+function compareReferenceNames(left, right) {
+  return left.localeCompare(right, undefined, {
+    numeric: true,
+    sensitivity: "base",
+  });
 }
 
 function renderCss() {
   return `
+@import url("https://fonts.googleapis.com/css2?family=PT+Sans:wght@400;700&family=Fira+Code:wght@400;600;700&display=swap");
+
 :root {
   --bg: #111;
   --panel: #1a1a1a;
@@ -397,15 +536,17 @@ function renderCss() {
   --operator: #d4d4d4;
   --punctuation: #808080;
   --theme-accent: #f59e0b;
+  --target-bg: #342a18;
+  --anchor-offset: 84px;
   --section-heading: #dedede;
   --module-heading: #b8b8b8;
   --toc-item: #858585;
   --toc-item-hover: #d0d0d0;
-  --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
-  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+  --font-mono: "Fira Code", ui-monospace, SFMono-Regular, "SF Mono", Menlo, Monaco, "Cascadia Mono", "Cascadia Code", Consolas, "Liberation Mono", "Courier New", monospace;
+  --font-sans: "PT Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Arial, sans-serif;
 }
 * { box-sizing: border-box; }
-html { scroll-behavior: smooth; }
+html { scroll-behavior: smooth; scroll-padding-top: var(--anchor-offset); }
 body {
   margin: 0;
   background: var(--panel);
@@ -425,9 +566,10 @@ a:hover, a:focus-visible { color: var(--function); text-decoration: underline; }
   gap: 16px;
   min-height: 60px;
   padding: 12px 16px;
-  background: rgba(26, 26, 26, 0.96);
+  background: #1b1b1b;
   border-bottom: 1px solid var(--border);
   backdrop-filter: blur(14px);
+  letter-spacing: 0.05em;
 }
 .site-brand {
   display: flex;
@@ -549,29 +691,36 @@ main { min-width: 0; padding: 28px; }
 .module-header { display: flex; align-items: baseline; justify-content: space-between; gap: 16px; margin-bottom: 18px; padding-bottom: 10px; border-bottom: 1px solid var(--border); }
 .module-header h3 { color: var(--module-heading); }
 .module-header code { color: var(--muted); font-size: 13px; }
-.card { margin: 0 0 28px; padding: 0 0 8px; }
-.card:target .item-title { color: var(--theme-accent); }
+.card { margin: -8px -12px 20px; padding: 8px 12px 16px; border-radius: 8px; scroll-margin-top: var(--anchor-offset); }
+.card:target { background: var(--target-bg); }
 .card-header { margin-bottom: 12px; }
 .item-title { color: var(--text); font-family: var(--font-mono); font-size: 18px; line-height: 1.35; }
 .source { margin-top: 4px; color: var(--muted); font-family: var(--font-mono); font-size: 12px; }
-.summary { margin-bottom: 14px; color: var(--text); }
+.summary { margin-bottom: 14px; font-size: 14px; color: var(--text); }
 .summary p:last-child { margin-bottom: 0; }
 pre, code { font-family: var(--font-mono); }
 pre { margin: 12px 0 0; padding: 12px; overflow: auto; background: var(--bg); border: 1px solid var(--border); color: var(--operator); font-size: 13px; line-height: 1.5; }
 code { color: var(--variable); font-size: 0.95em; }
 pre code { color: inherit; font-size: inherit; }
+.code-type-link { color: var(--type); text-decoration: none; border-bottom: 1px dotted currentColor; }
+.code-type-link:hover,
+.code-type-link:focus-visible { color: var(--function); text-decoration: none; outline: none; }
 .table-wrap { overflow: auto; border: 1px solid var(--border); }
 table { width: 100%; border-collapse: collapse; min-width: 560px; }
 th, td { padding: 10px 12px; border-bottom: 1px solid var(--border); text-align: left; vertical-align: top; }
 tr:last-child td { border-bottom: 0; }
+tr[id] { scroll-margin-top: var(--anchor-offset); }
+tr:target { background: var(--target-bg); }
 th { background: var(--bg); color: var(--muted); font-size: 12px; font-weight: 700; letter-spacing: 0.05em; text-transform: uppercase; }
-td:first-child { width: 180px; color: var(--variable); font-family: var(--font-mono); font-size: 13px; }
+td { font-size: 14px; }
+td:first-child { width: 180px; color: var(--variable); font-family: var(--font-mono); }
 td code { color: var(--operator); }
 .tag-list { display: grid; gap: 10px; margin: 14px 0 0; }
 .tag { padding: 10px 12px; background: var(--bg); border: 1px solid var(--border); }
 .tag strong { display: block; margin-bottom: 4px; color: var(--theme-accent); font-size: 12px; letter-spacing: 0.05em; text-transform: uppercase; }
 .examples { display: grid; gap: 10px; }
 @media (max-width: 900px) {
+  :root { --anchor-offset: 136px; }
   .site-header { align-items: flex-start; flex-wrap: wrap; }
   .site-nav { order: 3; width: 100%; justify-content: flex-start; overflow: auto; padding-top: 4px; }
   .layout { display: block; }
@@ -587,28 +736,40 @@ td code { color: var(--operator); }
 }
 
 function renderToc(referenceGroups) {
-  return `${referenceGroups.map((group) => `
+  return `${referenceGroups
+    .map(
+      (group) => `
 <section class="toc-group">
   <h2>${escapeHtml(group.title)}</h2>
-  ${Array.from(group.modules.entries()).map(([moduleName, moduleItems]) => `
+  ${Array.from(group.modules.entries())
+    .map(
+      ([moduleName, moduleItems]) => `
   <section class="toc-module">
     <h3>${escapeHtml(moduleName)}</h3>
     <ul>
       ${moduleItems.map((item) => `<li><a href="#${item.id}">${escapeHtml(item.tocTitle)}</a></li>`).join("\n      ")}
     </ul>
-  </section>`).join("\n")}
-</section>`).join("\n")}`;
+  </section>`,
+    )
+    .join("\n")}
+</section>`,
+    )
+    .join("\n")}`;
 }
 
 function renderReferenceGroup(group, linkTargets) {
-  return `<section class="reference-group" id="group-${slug(group.title)}">
+  return `<section class="reference-group" id="group-${slug(group.key)}">
   <h2>${escapeHtml(group.title)}</h2>
-  ${Array.from(group.modules.entries()).map(([moduleName, moduleItems]) => renderModule(moduleName, moduleItems, linkTargets)).join("\n")}
+  ${Array.from(group.modules.entries())
+    .map(([moduleName, moduleItems]) =>
+      renderModule(group, moduleName, moduleItems, linkTargets),
+    )
+    .join("\n")}
 </section>`;
 }
 
-function renderModule(moduleName, moduleItems, linkTargets) {
-  return `<section class="module" id="module-${slug(moduleName)}-${slug(moduleItems[0]?.kind === "function" ? "functions" : "other")}">
+function renderModule(group, moduleName, moduleItems, linkTargets) {
+  return `<section class="module" id="module-${slug(moduleName)}-${slug(group.key)}">
   <div class="module-header">
     <h3>${escapeHtml(moduleName)}</h3>
     <code>src/${escapeHtml(moduleItems[0]?.modulePath ?? "")}</code>
@@ -618,13 +779,23 @@ function renderModule(moduleName, moduleItems, linkTargets) {
 }
 
 function renderItem(item, linkTargets) {
-  const params = item.doc.params.length > 0 ? renderParams(item.doc.params, linkTargets) : "";
-  const returns = item.doc.returns.length > 0 ? renderTags("Returns", item.doc.returns, linkTargets) : "";
-  const throwsTags = item.doc.throws.length > 0 ? renderTags("Throws", item.doc.throws, linkTargets) : "";
+  const params =
+    item.doc.params.length > 0
+      ? renderParams(item.doc.params, linkTargets)
+      : "";
+  const returns =
+    item.doc.returns.length > 0
+      ? renderTags("Returns", item.doc.returns, linkTargets)
+      : "";
+  const throwsTags =
+    item.doc.throws.length > 0
+      ? renderTags("Throws", item.doc.throws, linkTargets)
+      : "";
   const examples = renderExamples(item.doc.examples, linkTargets);
-  const members = item.members.length > 0 ? renderMembers(item.members, linkTargets) : "";
-  const signature = item.kind === "interface" ? "" : `
-  <pre><code>${escapeHtml(item.signature)}</code></pre>`;
+  const members =
+    item.members.length > 0 ? renderMembers(item.members, linkTargets) : "";
+  const signature = `
+  <pre><code>${renderLinkedCode(item.signature, linkTargets, item.signatureLinks)}</code></pre>`;
   return `<article class="card" id="${item.id}">
   <div class="card-header">
     <div>
@@ -665,7 +836,7 @@ function renderMembers(members, linkTargets) {
   <table>
     <thead><tr><th>Name</th><th>Signature</th><th>Description</th></tr></thead>
     <tbody>
-      ${members.map((member) => `<tr id="${member.id}"><td>${escapeHtml(member.name)}</td><td><code>${escapeHtml(member.signature)}</code></td><td>${member.doc ? renderDocBlocks(member.doc.summary, linkTargets) : ""}</td></tr>`).join("\n      ")}
+      ${members.map((member) => `<tr id="${member.id}"><td>${escapeHtml(member.name)}</td><td><code>${renderLinkedCode(member.signature, linkTargets, member.signatureLinks)}</code></td><td>${member.doc ? renderDocBlocks(member.doc.summary, linkTargets) : ""}</td></tr>`).join("\n      ")}
     </tbody>
   </table>
 </div>`;
@@ -703,9 +874,14 @@ function renderDocBlocks(text, linkTargets) {
         codeLines.push(lines[i]);
         i += 1;
       }
-      const languageClass = language ? ` class="language-${escapeAttribute(language)}"` : "";
+      const languageClass = language
+        ? ` class="language-${escapeAttribute(language)}"`
+        : "";
       const code = codeLines.join("\n").trim();
-      if (code) blocks.push(`<pre><code${languageClass}>${escapeHtml(code)}</code></pre>`);
+      if (code)
+        blocks.push(
+          `<pre><code${languageClass}>${escapeHtml(code)}</code></pre>`,
+        );
       continue;
     }
     if (line.trim() === "") {
@@ -724,6 +900,60 @@ function renderDocBlocks(text, linkTargets) {
   }
 }
 
+function renderLinkedCode(code, linkTargets, linkNames) {
+  if (!code) return "";
+  const enabledNames = new Set(
+    Array.from(linkNames ?? []).filter(
+      (name) => linkTargets.has(name) || linkTargets.has(name.split(/[.#]/)[0]),
+    ),
+  );
+  if (enabledNames.size === 0) return escapeHtml(code);
+
+  const tokens = [];
+  const pattern =
+    /([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*)|(`(?:\\.|[^`\\])*`|'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*")|(\/\/[^\n]*|\/\*[\s\S]*?\*\/)/g;
+  let last = 0;
+  let match;
+  while ((match = pattern.exec(code))) {
+    tokens.push(escapeHtml(code.slice(last, match.index)));
+    const identifier = match[1];
+    if (identifier) {
+      tokens.push(renderCodeIdentifier(identifier, enabledNames, linkTargets));
+    } else {
+      tokens.push(escapeHtml(match[0]));
+    }
+    last = match.index + match[0].length;
+  }
+  tokens.push(escapeHtml(code.slice(last)));
+  return tokens.join("");
+}
+
+function renderCodeIdentifier(identifier, enabledNames, linkTargets) {
+  const directId = enabledNames.has(identifier)
+    ? resolveLinkTarget(identifier, linkTargets)
+    : undefined;
+  if (directId) return renderCodeLink(identifier, directId);
+
+  const segments = identifier.split(".");
+  if (segments.length === 1) return escapeHtml(identifier);
+
+  const last = segments[segments.length - 1];
+  const lastId = enabledNames.has(last)
+    ? resolveLinkTarget(last, linkTargets)
+    : undefined;
+  if (!lastId) return escapeHtml(identifier);
+
+  return `${escapeHtml(segments.slice(0, -1).join("."))}.${renderCodeLink(last, lastId)}`;
+}
+
+function resolveLinkTarget(name, linkTargets) {
+  return linkTargets.get(name) ?? linkTargets.get(name.split(/[.#]/)[0]);
+}
+
+function renderCodeLink(label, id) {
+  return `<a class="code-type-link" href="#${id}">${escapeHtml(label)}</a>`;
+}
+
 function renderInline(text, linkTargets) {
   const tokens = [];
   let rest = text;
@@ -735,7 +965,8 @@ function renderInline(text, linkTargets) {
     if (match[2]) {
       const target = match[2].trim();
       const label = (match[3] ?? target).trim();
-      const id = linkTargets.get(target) ?? linkTargets.get(target.split(/[.#]/)[0]);
+      const id =
+        linkTargets.get(target) ?? linkTargets.get(target.split(/[.#]/)[0]);
       const labelHtml = `<code>${escapeHtml(label)}</code>`;
       tokens.push(id ? `<a href="#${id}">${labelHtml}</a>` : labelHtml);
     } else if (match[4]) {
@@ -759,10 +990,12 @@ function groupBy(values, keyOf) {
 }
 
 function slug(value) {
-  return value
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-+|-+$/g, "") || "item";
+  return (
+    value
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "") || "item"
+  );
 }
 
 function normalizePath(value) {

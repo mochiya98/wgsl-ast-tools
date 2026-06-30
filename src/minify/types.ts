@@ -11,6 +11,10 @@ export interface MinifyOptions {
   normalizeLiterals?: boolean;
   /** Fold conservative literal-only integer and boolean constant expressions. */
   foldConstants?: boolean;
+  /** Remove compile-time assertions and declarations/local bindings proven unreachable after other minify transforms. */
+  removeUnused?: boolean;
+  /** Preserve unused top-level declarations. */
+  keepTopLevelUnused?: boolean;
   /** When parsing fails, minify the token stream by removing trivia only. */
   fallbackToTokenMinify?: boolean;
 }
@@ -29,6 +33,7 @@ export interface MinifyPlan {
   removedRedundantParens: number;
   normalizedLiterals: number;
   foldedConstants: number;
+  removedUnused: number;
 }
 
 /** Result mode: AST-based minification or token-based fallback. */

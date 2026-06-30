@@ -1,4 +1,11 @@
 import type { Position, Span } from "./ast.js";
+import { isDigit, isIdentPart, isIdentStart } from "./internal/char-class.js";
+import { scanNumericLiteral } from "./internal/numeric-literal.js";
+import {
+  OPERATOR_LEXEMES,
+  PUNCTUATION,
+  WGSL_KEYWORD_SET,
+} from "./internal/syntax.js";
 
 /** Lexical token categories produced by the WGSL lexer. */
 export type TokenKind =
@@ -32,151 +39,52 @@ export class LexError extends Error {
   }
 }
 
-const KEYWORDS = new Set([
-  "alias",
-  "break",
-  "case",
-  "const",
-  "const_assert",
-  "continue",
-  "continuing",
-  "default",
-  "diagnostic",
-  "discard",
-  "else",
-  "enable",
-  "false",
-  "fn",
-  "for",
-  "if",
-  "let",
-  "loop",
-  "override",
-  "return",
-  "struct",
-  "switch",
-  "true",
-  "var",
-  "while",
-  "bitcast",
-  "requires",
-  "diagnostic",
-  "const_assert",
-  "bool",
-  "f16",
-  "f32",
-  "f64",
-  "i32",
-  "i64",
-  "u32",
-  "u64",
-  "vec2",
-  "vec3",
-  "vec4",
-  "mat2x2",
-  "mat2x3",
-  "mat2x4",
-  "mat3x2",
-  "mat3x3",
-  "mat3x4",
-  "mat4x2",
-  "mat4x3",
-  "mat4x4",
-  "array",
-  "atomic",
-  "ptr",
-  "sampler",
-  "sampler_comparison",
-  "texture_1d",
-  "texture_2d",
-  "texture_2d_array",
-  "texture_3d",
-  "texture_cube",
-  "texture_cube_array",
-  "texture_multisampled_2d",
-  "texture_storage_1d",
-  "texture_storage_2d",
-  "texture_storage_2d_array",
-  "texture_storage_3d",
-  "texture_depth_2d",
-  "texture_depth_2d_array",
-  "texture_depth_cube",
-  "texture_depth_cube_array",
-  "texture_depth_multisampled_2d",
-]);
+export type TriviaOrCommentKind = "whitespace" | "lineComment" | "blockComment";
 
-const OPERATORS = [
-  ">>=",
-  "<<=",
-  "->",
-  "++",
-  "--",
-  "==",
-  "!=",
-  "<=",
-  ">=",
-  "&&",
-  "||",
-  "<<",
-  ">>",
-  "+=",
-  "-=",
-  "*=",
-  "/=",
-  "%=",
-  "&=",
-  "|=",
-  "^=",
-  "+",
-  "-",
-  "*",
-  "/",
-  "%",
-  "&",
-  "|",
-  "^",
-  "~",
-  "!",
-  "=",
-  "<",
-  ">",
-  ".",
-  ",",
-  ":",
-  ";",
-  "@",
-  "(",
-  ")",
-  "{",
-  "}",
-  "[",
-  "]",
-];
-
-const PUNCT = new Set(["(", ")", "{", "}", "[", "]", ",", ":", ";", ".", "@"]);
-
-function isIdentStart(ch: string): boolean {
-  return /[A-Za-z_]/.test(ch) || ch.charCodeAt(0) >= 0x80;
+export interface TriviaOrCommentSpan {
+  kind: TriviaOrCommentKind;
+  start: number;
+  end: number;
+  closed: boolean;
 }
 
-function isIdentPart(ch: string): boolean {
-  return /[A-Za-z0-9_]/.test(ch) || ch.charCodeAt(0) >= 0x80;
-}
+export function scanTriviaOrComment(
+  source: string,
+  index: number,
+): TriviaOrCommentSpan | undefined {
+  const start = index;
+  if (/^[\t\n\r ]$/.test(source[index] ?? "")) {
+    while (index < source.length && /[\t\n\r ]/.test(source[index]!)) index++;
+    return { kind: "whitespace", start, end: index, closed: true };
+  }
 
-function isDigit(ch: string): boolean {
-  return ch >= "0" && ch <= "9";
-}
+  if (source.startsWith("//", index)) {
+    const newline = source.indexOf("\n", index + 2);
+    return newline === -1
+      ? { kind: "lineComment", start, end: source.length, closed: false }
+      : { kind: "lineComment", start, end: newline + 1, closed: true };
+  }
 
-function isHex(ch: string): boolean {
-  return /[0-9A-Fa-f]/.test(ch);
-}
+  if (source.startsWith("/*", index)) {
+    let depth = 1;
+    index += 2;
+    while (index < source.length) {
+      if (source.startsWith("/*", index)) {
+        depth++;
+        index += 2;
+      } else if (source.startsWith("*/", index)) {
+        depth--;
+        index += 2;
+        if (depth === 0)
+          return { kind: "blockComment", start, end: index, closed: true };
+      } else {
+        index++;
+      }
+    }
+    return { kind: "blockComment", start, end: source.length, closed: false };
+  }
 
-function isBin(ch: string): boolean {
-  return ch === "0" || ch === "1";
-}
-
-function isOct(ch: string): boolean {
-  return ch >= "0" && ch <= "7";
+  return undefined;
 }
 
 export class Lexer {
@@ -207,7 +115,12 @@ export class Lexer {
 
     if (isIdentStart(ch)) {
       const lexeme = this.consumeWhile(isIdentPart);
-      const kind: TokenKind = lexeme === "true" || lexeme === "false" ? "bool" : KEYWORDS.has(lexeme) ? "keyword" : "ident";
+      const kind: TokenKind =
+        lexeme === "true" || lexeme === "false"
+          ? "bool"
+          : WGSL_KEYWORD_SET.has(lexeme)
+            ? "keyword"
+            : "ident";
       return this.token(kind, lexeme, start);
     }
 
@@ -215,10 +128,14 @@ export class Lexer {
       return this.number(start);
     }
 
-    for (const op of OPERATORS) {
+    for (const op of OPERATOR_LEXEMES) {
       if (this.source.startsWith(op, this.index)) {
         this.advanceBy(op.length);
-        return this.token(PUNCT.has(op) ? "punct" : "operator", op, start);
+        return this.token(
+          PUNCTUATION.has(op) ? "punct" : "operator",
+          op,
+          start,
+        );
       }
     }
 
@@ -227,95 +144,28 @@ export class Lexer {
 
   private number(start: Position): Token {
     const begin = this.index;
-    let kind: TokenKind = "int";
-
-    if (this.peek() === "0" && (this.peek(1) === "x" || this.peek(1) === "X")) {
-      this.advanceBy(2);
-      if (!isHex(this.peek())) throw new LexError("expected hexadecimal digit", this.position());
-      this.consumeWhile(isHex);
-      if (this.peek() === ".") {
-        kind = "float";
-        this.advance();
-        this.consumeWhile(isHex);
-      }
-      if (this.peek() === "p" || this.peek() === "P") {
-        kind = "float";
-        this.advance();
-        if (this.peek() === "+" || this.peek() === "-") this.advance();
-        if (!isDigit(this.peek())) throw new LexError("expected exponent digit", this.position());
-        this.consumeWhile(isDigit);
-      }
-    } else if (this.peek() === "0" && (this.peek(1) === "b" || this.peek(1) === "B")) {
-      this.advanceBy(2);
-      if (!isBin(this.peek())) throw new LexError("expected binary digit", this.position());
-      this.consumeWhile(isBin);
-    } else if (this.peek() === "0" && (this.peek(1) === "o" || this.peek(1) === "O")) {
-      this.advanceBy(2);
-      if (!isOct(this.peek())) throw new LexError("expected octal digit", this.position());
-      this.consumeWhile(isOct);
-    } else {
-      this.consumeWhile(isDigit);
-      if (this.peek() === ".") {
-        kind = "float";
-        this.advance();
-        this.consumeWhile(isDigit);
-      }
-      if (this.peek() === "e" || this.peek() === "E") {
-        kind = "float";
-        this.advance();
-        if (this.peek() === "+" || this.peek() === "-") this.advance();
-        if (!isDigit(this.peek())) throw new LexError("expected exponent digit", this.position());
-        this.consumeWhile(isDigit);
-      }
+    const scan = scanNumericLiteral(this.source, begin);
+    if (!scan) throw new LexError("expected numeric literal", start);
+    if (!scan.valid) {
+      const errorOffset = scan.error?.offset ?? 0;
+      throw new LexError(
+        scan.error?.message ?? "invalid numeric literal",
+        this.positionAt(begin + errorOffset),
+      );
     }
-
-    const suffix = this.peek();
-    if (suffix === "l" && this.peek(1) === "f") {
-      kind = "float";
-      this.advanceBy(2);
-    } else if (suffix === "f" || suffix === "h") {
-      kind = "float";
-      this.advance();
-    } else if (suffix === "l" && (this.peek(1) === "i" || this.peek(1) === "u")) {
-      this.advanceBy(2);
-    } else if (suffix === "i" || suffix === "u") {
-      this.advance();
-    }
-
+    this.advanceTo(begin + scan.length);
     const lexeme = this.source.slice(begin, this.index);
-    return this.token(kind, lexeme, start);
+    return this.token(scan.kind, lexeme, start);
   }
 
   private skipTrivia(): void {
-    let changed = true;
-    while (changed && !this.atEnd()) {
-      changed = false;
-      while (!this.atEnd() && /[\t\n\r ]/.test(this.peek())) {
-        this.advance();
-        changed = true;
+    while (!this.atEnd()) {
+      const trivia = scanTriviaOrComment(this.source, this.index);
+      if (!trivia) return;
+      if (trivia.kind === "blockComment" && !trivia.closed) {
+        throw new LexError("unterminated block comment", this.position());
       }
-      if (this.source.startsWith("//", this.index)) {
-        while (!this.atEnd() && this.peek() !== "\n") this.advance();
-        changed = true;
-        continue;
-      }
-      if (this.source.startsWith("/*", this.index)) {
-        this.advanceBy(2);
-        let depth = 1;
-        while (depth > 0) {
-          if (this.atEnd()) throw new LexError("unterminated block comment", this.position());
-          if (this.source.startsWith("/*", this.index)) {
-            this.advanceBy(2);
-            depth++;
-          } else if (this.source.startsWith("*/", this.index)) {
-            this.advanceBy(2);
-            depth--;
-          } else {
-            this.advance();
-          }
-        }
-        changed = true;
-      }
+      this.advanceTo(trivia.end);
     }
   }
 
@@ -331,6 +181,20 @@ export class Lexer {
 
   private position(): Position {
     return { line: this.line, column: this.column, offset: this.index };
+  }
+
+  private positionAt(offset: number): Position {
+    let line = 1;
+    let column = 1;
+    for (let i = 0; i < offset; i++) {
+      if (this.source[i] === "\n") {
+        line++;
+        column = 1;
+      } else {
+        column++;
+      }
+    }
+    return { line, column, offset };
   }
 
   private peek(offset = 0): string {
@@ -350,6 +214,10 @@ export class Lexer {
 
   private advanceBy(n: number): void {
     for (let i = 0; i < n; i++) this.advance();
+  }
+
+  private advanceTo(end: number): void {
+    while (this.index < end) this.advance();
   }
 
   private atEnd(): boolean {

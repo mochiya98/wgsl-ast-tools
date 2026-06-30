@@ -1,6 +1,6 @@
 {
   "name": "wgsl-ast-tools",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "WGSL AST decoder/encoder and minifier",
   "author": "Yukimasa Funaoka <yukimasafunaoka@gmail.com> (http://github.com/mochiya98)",
   "type": "module",
@@ -27,7 +27,11 @@
   "scripts": {
     "clean": "rm -rf dist",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "build": "rolldown -c rolldown.config.mjs && tsc -p tsconfig.json && node tsdoc-builder/build.mjs",
+    "build:main": "rolldown -c rolldown.config.mjs && tsc -p tsconfig.json",
+    "build:playground": "rsbuild build -c playground/rsbuild.config.ts",
+    "build:docs": "node tsdoc-builder/build.mjs",
+    "build": "yarn build:main && yarn build:playground && yarn build:docs",
+    "dev:playground": "rsbuild -c playground/rsbuild.config.ts",
     "test": "node --test --experimental-test-coverage",
     "prepack": "yarn build",
     "pretest": "yarn build",
@@ -42,7 +46,10 @@
   ],
   "license": "MIT",
   "devDependencies": {
+    "@rsbuild/core": "^2.1.1",
+    "@types/node": "^26.0.1",
     "rolldown": "^1.1.2",
+    "rsbuild-plugin-html-minifier-terser": "^1.1.5",
     "typescript": "^5.8.0"
   },
   "sideEffects": false,

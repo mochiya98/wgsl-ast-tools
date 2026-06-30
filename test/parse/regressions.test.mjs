@@ -1,6 +1,19 @@
 import test, { describe } from "node:test";
 import assert from "node:assert/strict";
-import { Parser, encode, parse, tokenize } from "../../dist/es/index.js";
+import {
+  advance,
+  createParserContext,
+  encode,
+  encodeStatementListFragment,
+  expectTemplateClose,
+  isTemplateClose,
+  parse,
+  parseFragment,
+  parseStatementListFragment,
+  peek,
+  previous,
+  tokenize,
+} from "../../dist/es/index.js";
 
 describe("parser regressions", () => {
   test("reports token and parser errors and splits template-close operators", () => {
@@ -12,23 +25,22 @@ describe("parser regressions", () => {
     );
     parse(";;;");
 
-    const splitParser = new Parser(tokenize(">>="));
-    assert.equal(splitParser.splitTemplateCloseToken(), true);
-    assert.equal(splitParser.peek().lexeme, ">");
-    assert.equal(splitParser.peek(1).lexeme, ">=");
+    const splitParser = createParserContext(tokenize(">>="));
+    assert.equal(expectTemplateClose(splitParser).lexeme, ">");
+    assert.equal(peek(splitParser).lexeme, ">=");
 
-    const noSplitParser = new Parser(tokenize("fn"));
-    assert.equal(noSplitParser.splitTemplateCloseToken(), false);
+    const noSplitParser = createParserContext(tokenize("fn"));
+    assert.throws(() => expectTemplateClose(noSplitParser), /expected '>'/);
     assert.throws(() => parse("alias A = array<i32;"), /expected '>'/);
 
-    const emptyParser = new Parser(tokenize(""));
-    assert.equal(emptyParser.previous().kind, "eof");
+    const emptyParser = createParserContext(tokenize(""));
+    assert.equal(previous(emptyParser).kind, "eof");
 
-    const parser = new Parser(tokenize("fn"));
-    assert.equal(parser.isTemplateClose(), false);
-    parser.advance();
-    assert.equal(parser.peek(99).kind, "eof");
-    assert.equal(parser.previous().lexeme, "fn");
+    const parser = createParserContext(tokenize("fn"));
+    assert.equal(isTemplateClose(parser), false);
+    advance(parser);
+    assert.equal(peek(parser, 99).kind, "eof");
+    assert.equal(previous(parser).lexeme, "fn");
 
     assert.throws(() => parse("enable f16"), /expected ';'/);
     assert.throws(() => parse("alias A = ;"), /expected type/);
@@ -56,5 +68,43 @@ describe("parser regressions", () => {
     assert.match(out, /default,0,1:/);
     assert.match(out, /default,2:/);
     assert.match(out, /case 1:/);
+  });
+
+  test("rejects a parenthesized expression as a call target", () => {
+    assert.throws(
+      () => parse("fn f(){(a + b)();}"),
+      /expected call target/,
+    );
+  });
+
+  test("parses explicit module and statement-list fragments", () => {
+    const module = parseFragment("fn f(){}", { kind: "module" });
+    assert.equal(module.kind, "Module");
+    assert.equal(module.functions[0].name, "f");
+
+    const block = parseFragment("let value = 1; value += 2; ;", { kind: "statementList" });
+    assert.equal(block.kind, "BlockStmt");
+    assert.equal(block.statements.length, 2);
+    assert.equal(
+      encodeStatementListFragment(block, { minify: true }).trim(),
+      "let value=1;value+=2;",
+    );
+
+    const empty = parseStatementListFragment(" ; ; ");
+    assert.equal(empty.statements.length, 0);
+    assert.ok(empty.span);
+  });
+
+  test("encodes statement-list fragments with both pretty and minified separators", () => {
+    const statements = parseFragment("let x = 1; let y = x + 1;", { kind: "statementList" });
+
+    assert.equal(
+      encodeStatementListFragment(statements),
+      "let x = 1;\nlet y = x + 1;\n",
+    );
+    assert.equal(
+      encodeStatementListFragment(statements, { minify: true }),
+      "let x=1;let y=x+1;",
+    );
   });
 });

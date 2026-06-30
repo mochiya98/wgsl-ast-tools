@@ -1,9 +1,13 @@
+import { MODULE_DECL_LIST_BY_KIND } from "./ast-schema.js";
+
+/** A source position using 1-based line and column numbers plus a 0-based character offset. */
 export interface Position {
   line: number;
   column: number;
   offset: number;
 }
 
+/** Source range that bounds a token or AST node in the original WGSL text. */
 export interface Span {
   start: Position;
   end: Position;
@@ -46,6 +50,7 @@ export interface Module extends BaseNode {
   overrides: OverrideDecl[];
 }
 
+/** Any top-level WGSL declaration node that can appear in a {@link Module}. */
 export type Decl =
   | EnableDecl
   | DiagnosticDecl
@@ -246,6 +251,7 @@ export interface ConstAssertDecl extends BaseNode {
   condition: Expr;
 }
 
+/** Any WGSL type-syntax node. */
 export type TypeNode = NamedType | ArrayType | BindingArrayType | PtrType;
 
 /**
@@ -274,7 +280,7 @@ export interface NamedType extends BaseNode {
  */
 export interface ArrayType extends BaseNode {
   kind: "ArrayType";
-  element?: TypeNode;
+  element: TypeNode;
   size?: Expr;
 }
 
@@ -307,6 +313,7 @@ export interface PtrType extends BaseNode {
   accessMode?: string;
 }
 
+/** Any WGSL statement node, including local declaration statements. */
 export type Stmt =
   | BlockStmt
   | ReturnStmt
@@ -530,14 +537,27 @@ export interface SwitchStmt extends BaseNode {
  * default { b(); }
  * ```
  */
+export type SwitchSelector = DefaultSelector | ExprSelector;
+
+/** A `default` selector inside a switch case clause. */
+export interface DefaultSelector extends BaseNode {
+  kind: "DefaultSelector";
+}
+
+/** An expression selector inside a switch case clause. */
+export interface ExprSelector extends BaseNode {
+  kind: "ExprSelector";
+  expr: Expr;
+}
+
+/** A `case` or `default` clause inside a {@link SwitchStmt}. */
 export interface SwitchCaseClause extends BaseNode {
   kind: "SwitchCaseClause";
-  selectors: Expr[];
-  isDefault: boolean;
-  defaultFirst: boolean;
+  selectors: SwitchSelector[];
   body: BlockStmt;
 }
 
+/** Any WGSL expression node. */
 export type Expr =
   | IdentExpr
   | LiteralExpr
@@ -694,6 +714,11 @@ export interface ParenExpr extends BaseNode {
   expr: Expr;
 }
 
+/**
+ * Create an empty WGSL module with every declaration index initialized.
+ *
+ * @returns A {@link Module} with no declarations.
+ */
 export function emptyModule(): Module {
   return {
     kind: "Module",
@@ -708,6 +733,13 @@ export function emptyModule(): Module {
     overrides: [],
   };
 }
+
+/**
+ * Rebuild the categorized declaration arrays on a module from `declarations`.
+ *
+ * @param module - Module whose declaration indexes should be refreshed.
+ * @returns The same module instance after reindexing.
+ */
 export function reindexModule(module: Module): Module {
   module.enables = [];
   module.diagnostics = [];
@@ -719,36 +751,13 @@ export function reindexModule(module: Module): Module {
   module.overrides = [];
 
   for (const decl of module.declarations) {
-    switch (decl.kind) {
-      case "EnableDecl":
-        module.enables.push(decl);
-        break;
-      case "DiagnosticDecl":
-        module.diagnostics.push(decl);
-        break;
-      case "StructDecl":
-        module.structs.push(decl);
-        break;
-      case "FunctionDecl":
-        module.functions.push(decl);
-        break;
-      case "VarDecl":
-        module.globalVars.push(decl);
-        break;
-      case "LexicalDecl":
-        module.values.push(decl);
-        break;
-      case "OverrideDecl":
-        module.overrides.push(decl);
-        break;
-      case "AliasDecl":
-        module.aliases.push(decl);
-        break;
-      case "ConstAssertDecl":
-        break;
-      default:
-        assertNever(decl);
+    if (
+      !Object.prototype.hasOwnProperty.call(MODULE_DECL_LIST_BY_KIND, decl.kind)
+    ) {
+      assertNever(decl as never);
     }
+    const list = MODULE_DECL_LIST_BY_KIND[decl.kind];
+    if (list) module[list].push(decl as never);
   }
 
   return module;

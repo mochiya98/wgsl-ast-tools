@@ -16,7 +16,7 @@ Try it: [wgsl-ast-tools Playground](https://mochiya98.github.io/wgsl-ast-tools/p
 Install and import the package. All public APIs are exported from the package root.
 
 ```ts
-import { parse, encode, tokenize, minify, minifyTokens, walkModule } from "wgsl-ast-tools";
+import { parse, encode, tokenize, minify, minifyTokens, walk } from "wgsl-ast-tools";
 ```
 
 ### Parsing
@@ -78,8 +78,11 @@ const result = minify(source, {
 });
 
 console.log(result.code);
-console.log(result.plan); // renames, removed parens, normalized literals, folded constants
+console.log(result.ast); // minified Module
+console.log(result.plan); // renames, removed parens, normalized literals, folded constants, removed unused
 console.log(result.mode); // "ast" or "tokens"
+console.log(result.tokens); // { before, after } token counts around minification
+console.log(result.fallback); // set when mode === "tokens" describes the parse failure
 ```
 
 `MinifyOptions`:
@@ -88,7 +91,16 @@ console.log(result.mode); // "ast" or "tokens"
 - `removeRedundantParens` — drop unnecessary parentheses
 - `normalizeLiterals` — shorten numeric literal spellings
 - `foldConstants` — fold literal-only integer and boolean expressions
+- `removeUnused` — remove unreachable local bindings and `const_assert`s proven dead after other transforms
+- `keepTopLevelUnused` — preserve unused top-level declarations
 - `fallbackToTokenMinify` — fall back to token-based minification when parsing fails
+
+To preview which transforms would apply without generating code, use `collectMinifyPlan`:
+
+```ts
+const plan = collectMinifyPlan(source, { renameLocals: true });
+console.log(plan.renames); // RenameDecision[]
+```
 
 When the input is a partial snippet (for example, a shader chunk inside a template string), `minify` still attempts to minify parseable fragments. For token-only minification, use `minifyTokens`.
 
@@ -100,24 +112,26 @@ const code = minifyTokens(chunk);
 
 ### Walking the AST
 
-`walkModule`, `walkDecl`, `walkStmt`, `walkExpr`, and `walkType` traverse the AST with visitor callbacks.
+`walk(root, visitor, options?)` traverses any AST subtree (a `Module`, `Decl`, `Stmt`, `Expr`, `TypeNode`, etc.) with `enter`/`leave` callbacks, plus optional `scope` and `edge` hooks.
 
 ```ts
-import { walkModule } from "wgsl-ast-tools";
+import { walk } from "wgsl-ast-tools";
 
-walkModule(ast, {
-  enterDecl(decl) {
-    if (decl.kind === "FunctionDecl") {
-      console.log("function", decl.name);
+walk(ast, {
+  enter(node, ctx) {
+    if (node.kind === "FunctionDecl") {
+      console.log("function", node.name);
     }
   },
-  leaveExpr(expr) {
-    // transform or inspect expressions
+  leave(node, ctx) {
+    if (ctx.role === "expr") {
+      // transform or inspect expressions
+    }
   },
 });
 ```
 
-Each visitor method can return a replacement node of the same kind. Return `void` to leave the node unchanged.
+Mutate traversal from the context: `ctx.replace(node)` swaps in a new node of the same kind, `ctx.remove()` drops a removable child, `ctx.skip()` skips the current node's children, and `ctx.stop()` halts traversal. The visitor's `scope` hook returns a value propagated to descendants, and `edge` intercepts each parent-to-child edge (optionally overriding the child scope). `walk` returns the (possibly replaced) root.
 
 ## LICENSE
 

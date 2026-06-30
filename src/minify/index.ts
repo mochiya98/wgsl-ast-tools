@@ -9,7 +9,12 @@ import { parse } from "../parser/index.js";
 import { applyMinify } from "./apply.js";
 import { errorMessage } from "./plan.js";
 import { minifyTokenFallback } from "./tokens.js";
-import type { MinifyOptions, MinifyPlan, MinifyResult, MinifyTokenInfo } from "./types.js";
+import type {
+  MinifyOptions,
+  MinifyPlan,
+  MinifyResult,
+  MinifyTokenInfo,
+} from "./types.js";
 
 /**
  * Minify WGSL source or a parsed AST.
@@ -30,7 +35,9 @@ export function minify(
       (options.fallbackToTokenMinify ?? false) &&
       isStartsWithStmtSeparator(input, ast);
     if (forceUseFallback) {
-      throw new Error("Input starts with a statement separator; falling back to token-based minification.");
+      throw new Error(
+        "Input starts with a statement separator; falling back to token-based minification.",
+      );
     }
     return minifyParsedModule(ast, options, input);
   } catch (err) {
@@ -59,7 +66,8 @@ function minifyParsedModule(
   sourceCode?: string,
 ): MinifyResult {
   const { ast, plan } = prepareMinifiedModule(input, options);
-  const code = encode(ast, { minify: true, preserveParens: false }).trim();
+  const preserveParens = !(options.removeRedundantParens ?? true);
+  const code = encode(ast, { minify: true, preserveParens }).trim();
   const beforeCode = sourceCode ?? encode(input).trim();
   return {
     code,
